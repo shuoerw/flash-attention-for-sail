@@ -128,7 +128,6 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         : (p.lengths ? p.lengths[batch] : p.cu_k[batch + 1] - k_start);
     int const right = query + k_count - q_count;
     int const left = max(right - WindowLeft, 0);
-    int const tile_origin = left;
     int const output_token = VarlenQ ? q_start + query : batch * p.q_length + query;
     auto* out = reinterpret_cast<uint4*>(p.o + int64_t(output_token) * kQElements);
     auto* lse = p.lse + (VarlenQ ? q_start + query : int64_t(batch) * kHeads * p.q_length + query);
@@ -146,17 +145,16 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
     auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(q_start + query) * p.q_token_stride;
     auto copy_kv = [&](uint16_t* dst, uint16_t const* src, int64_t token_stride,
-                       int n) {
-        int const row = tile_origin + n * kTileN;
+                       int tile) {
+        int const row = left + tile * kTileN;
         src += int64_t(k_start + row) * token_stride;
         int const valid_end = right + 1;
         load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
     };
 
-    int const first = (right - tile_origin) / kTileN;
-    int const last = (left - tile_origin) / kTileN;
+    int const last_tile = (right - left) / kTileN;
     load_tile<kHeads>(qv_smem, q_src, kHeads, p.q_head_stride, warp);
-    copy_kv(k_smem, p.k, p.k_token_stride, first);
+    copy_kv(k_smem, p.k, p.k_token_stride, 0);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -170,7 +168,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         read_matrix<false, true>(q_reg[d], q_base + d / 4 * 512 + d % 4 * 2);
     }
     __syncthreads();
-    copy_kv(qv_smem, p.v, p.v_token_stride, first);
+    copy_kv(qv_smem, p.v, p.v_token_stride, 0);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -183,12 +181,12 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     clear(softmax.row_sum);
 
     #pragma unroll 1
-    for (int n = first; n >= last; --n) {
+    for (int tile = 0; tile <= last_tile; ++tile) {
         float scores[2][8];
         auto score = make_tensor(make_rmem_ptr(&scores[0][0]),
             make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
         clear(score);
-        int const bank = (first - n) & 1;
+        int const bank = tile & 1;
         int const inactive = bank ^ 1;
         int const v_addr = v_base + bank * (kKvElements / 8);
 
@@ -218,9 +216,9 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         // The K readers and score producers have finished. The previous
         // V slot is free and the current V slot was filled one tile ahead.
         __syncthreads();
-        if (n > last) {
-            copy_kv(k_smem, p.k, p.k_token_stride, n - 1);
-            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, n - 1);
+        if (tile < last_tile) {
+            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1);
+            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1);
         }
 
         int const peer = tid ^ kHalfWarpGroup;
@@ -234,21 +232,35 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
             scores[key][v + 2] += x.z;
             scores[key][v + 3] += x.w;
         }
-        bool const needs_mask = n == first && tile_origin + (n + 1) * kTileN > right + 1;
+        bool const needs_mask = tile == last_tile && left + (tile + 1) * kTileN > right + 1;
         if (needs_mask) {
-            int const key_base = tile_origin + n * kTileN + (lane % 4) * 2;
+            int const key_base = left + tile * kTileN + (lane % 4) * 2;
             #pragma unroll
             for (int key = 0; key < 2; ++key) {
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     int const idx = key_base + key * 16 + (v % 2) + (v / 4) * 8;
-                    if (idx < left || idx > right) { scores[key][v] = -INFINITY; }
+                    if (idx > right) { scores[key][v] = -INFINITY; }
                 }
             }
         }
-        auto scales = softmax.template max_get_scale_skip<false, true>(score);
+        auto previous_max = make_fragment_like(softmax.row_max);
+        cute::copy(softmax.row_max, previous_max);
+        auto score_rows = make_tensor(score.data(), flash::convert_layout_acc_rowcol(score.layout()));
+        flash::template reduce_max<false>(score_rows, softmax.row_max);
+
+        // The first tile has no prior softmax contributions to rescale.
+        if (tile != 0 && (softmax.row_max(0) > previous_max(0) || softmax.row_max(1) > previous_max(1))) {
+            flash::Softmax<2>::TensorT scales;
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {
+                float const current_max = softmax.row_max(row) == -INFINITY ? 0.0f : softmax.row_max(row);
+                scales(row) = exp2f((previous_max(row) - current_max) * softmax.softmax_scale_log2);
+                softmax.row_sum(row) *= scales(row);
+            }
+            softmax.rescale_o(out_acc, scales);
+        }
         softmax.template online_softmax<false, true>(score);
-        if (softmax.need_rescale) { softmax.rescale_o(out_acc, scales); }
         uint32_t p_reg[2][4];
         auto p_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&p_reg[0][0])),
                                   make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
