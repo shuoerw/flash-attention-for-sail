@@ -382,18 +382,18 @@ void launch_d512_staged(D512SwaParams inputs, uint16_t* k, uint16_t* v, hggcStre
     inputs.k_token_stride = kDim;
     inputs.v_token_stride = kDim;
     if (inputs.cu_q) {
-        CHECK_CUDA(hggcFuncSetAttribute(d512_swa_fwd<WindowLeft, true, true>, hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, true, true>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
         d512_swa_fwd<WindowLeft, true, true><<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
     } else {
         dim3 grid(inputs.q_length, inputs.batch);
-        CHECK_CUDA(hggcFuncSetAttribute(d512_swa_fwd<WindowLeft, true, false>, hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, true, false>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
         d512_swa_fwd<WindowLeft, true, false><<<grid, kThreads, kSmemBytes, stream>>>(inputs);
     }
 }
 
 template <int WindowLeft>
 void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
-    CHECK_CUDA(hggcFuncSetAttribute(d512_swa_fwd<WindowLeft, false>, hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, false>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
     d512_swa_fwd<WindowLeft, false><<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
 }
 
