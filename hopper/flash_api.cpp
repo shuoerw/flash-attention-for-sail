@@ -1919,7 +1919,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef FLASHATTENTION_PPU_D512_SWA
         if (d512_swa) {
             at::Tensor kv_workspace;
-            if (params.page_table) {
+            // Short decode and Verify4 queries read paged K/V in the attention
+            // kernel. Longer queries amortize gathering the suffix across rows.
+            if (params.page_table && params.seqlen_q > 4) {
                 auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
                 kv_workspace = at::empty({2, tokens, 512}, q.options());
             }

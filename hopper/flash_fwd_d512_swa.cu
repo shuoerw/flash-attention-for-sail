@@ -99,8 +99,45 @@ __device__ __forceinline__ int operand_offset(int dim_atom, int key_atom) {
     return dim_atom / 4 * 256 + dim_atom % 4 * 2 + key_atom * 128;
 }
 
-template <int WindowLeft, bool Paged, bool VarlenQ = !Paged>
+__device__ __forceinline__ void load_paged_tile(
+        uint16_t* dst, uint16_t const* src, int64_t token_stride, int64_t page_stride,
+        int const* table, int page_size, int start, int valid_rows, int warp) {
+    static_assert(kTileN <= 64);
+    int const shift = page_size == 64 ? 6 : 7;
+    int const in_page = start & (page_size - 1);
+    int const prefix = min(valid_rows, page_size - in_page);
+    int const first_page = __ldg(table + (start >> shift));
+    auto const* page = src + int64_t(first_page) * page_stride;
+    auto* destination = dst + warp * kTileN * kCubeW;
+    uint32_t const address = static_cast<uint32_t>(__cvta_generic_to_shared(destination));
+    uint64_t const stride_w = token_stride * 2;
+    uint64_t const stride_n = stride_w * page_size;
+    // Each 32-row tile spans at most two pages. AIU copies the first
+    // contiguous run. The tail uses the same swizzle and zero-fills padding.
+    asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
+        "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+        :: "r"(address), "l"(page), "r"(kDim), "r"(page_size), "r"(1),
+           "r"(kCubeW), "r"(prefix), "r"(1), "l"(stride_w), "l"(stride_n),
+           "r"(warp * kCubeW), "r"(in_page), "r"(0), "r"(0));
+    for (int i = prefix * (kDim / 8) + threadIdx.x; i < kTileN * kDim / 8; i += kThreads) {
+        int const row = i / (kDim / 8);
+        int const col = (i % (kDim / 8)) * 8;
+        bool const valid = row < valid_rows;
+        int const token = start + row;
+        int const mapped = valid ? __ldg(table + (token >> shift)) : 0;
+        int64_t const input = valid
+            ? int64_t(mapped) * page_stride + int64_t(token & (page_size - 1)) * token_stride + col : 0;
+        int const output = col / kCubeW * kTileN * kCubeW +
+            ((row * kCubeW + col % kCubeW) ^ ((row & 7) << 3));
+        __ppu_pipeline_memcpy_async_zfill(dst + output, src + input, 16, valid ? 0 : 16, 1);
+    }
+    cute::cp_async_fence();
+}
+
+template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false>
 __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
+    static_assert(!DirectPaged || Paged);
     int const tid = threadIdx.x;
     int const lane = tid % 32;
     int const warp = __ppu_read_firstlane(tid / 32);
@@ -123,7 +160,8 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     int const q_count = p.used_q ? p.used_q[batch] : q_capacity;
     if (query >= q_count) { return; }
     int const staged_start = VarlenQ ? d512_staged_start(q_start, batch) : batch * (p.q_length + WindowLeft);
-    int const k_start = Paged ? staged_start : p.cu_k[batch];
+    int const k_start = DirectPaged ? max(0, p.lengths[batch] - (q_count + WindowLeft))
+                                    : (Paged ? staged_start : p.cu_k[batch]);
     int const k_count = Paged ? min(p.lengths[batch], q_count + WindowLeft)
         : (p.lengths ? p.lengths[batch] : p.cu_k[batch + 1] - k_start);
     int const right = query + k_count - q_count;
@@ -145,16 +183,22 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
     auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(q_start + query) * p.q_token_stride;
     auto copy_kv = [&](uint16_t* dst, uint16_t const* src, int64_t token_stride,
-                       int tile) {
+                       int tile, int64_t page_stride) {
         int const row = left + tile * kTileN;
-        src += int64_t(k_start + row) * token_stride;
         int const valid_end = right + 1;
-        load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
+        if constexpr (DirectPaged) {
+            load_paged_tile(dst, src, token_stride, page_stride,
+                p.page_table + int64_t(batch) * p.page_table_stride, p.page_size,
+                k_start + row, min(kTileN, valid_end - row), warp);
+        } else {
+            src += int64_t(k_start + row) * token_stride;
+            load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
+        }
     };
 
     int const last_tile = (right - left) / kTileN;
     load_tile<kHeads>(qv_smem, q_src, kHeads, p.q_head_stride, warp);
-    copy_kv(k_smem, p.k, p.k_token_stride, 0);
+    copy_kv(k_smem, p.k, p.k_token_stride, 0, p.k_page_stride);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -168,7 +212,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         read_matrix<false, true>(q_reg[d], q_base + d / 4 * 512 + d % 4 * 2);
     }
     __syncthreads();
-    copy_kv(qv_smem, p.v, p.v_token_stride, 0);
+    copy_kv(qv_smem, p.v, p.v_token_stride, 0, p.v_page_stride);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -217,8 +261,8 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         // V slot is free and the current V slot was filled one tile ahead.
         __syncthreads();
         if (tile < last_tile) {
-            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1);
-            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1);
+            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride);
+            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride);
         }
 
         int const peer = tid ^ kHalfWarpGroup;
@@ -368,6 +412,21 @@ __global__ void gather_active_suffix(D512SwaParams p, uint16_t* k_dst, uint16_t*
     }
 }
 
+template <int WindowLeft, bool DirectPaged>
+void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
+    if (inputs.cu_q) {
+        auto kernel = d512_swa_fwd<WindowLeft, true, true, DirectPaged>;
+        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
+                                        hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        kernel<<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
+    } else {
+        auto kernel = d512_swa_fwd<WindowLeft, true, false, DirectPaged>;
+        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
+                                        hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        kernel<<<dim3(inputs.q_length, inputs.batch), kThreads, kSmemBytes, stream>>>(inputs);
+    }
+}
+
 template <int WindowLeft>
 void launch_d512_staged(D512SwaParams inputs, uint16_t* k, uint16_t* v, hggcStream_t stream) {
     if (inputs.cu_q) {
@@ -381,20 +440,26 @@ void launch_d512_staged(D512SwaParams inputs, uint16_t* k, uint16_t* v, hggcStre
     inputs.v = v;
     inputs.k_token_stride = kDim;
     inputs.v_token_stride = kDim;
-    if (inputs.cu_q) {
-        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, true, true>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        d512_swa_fwd<WindowLeft, true, true><<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
-    } else {
-        dim3 grid(inputs.q_length, inputs.batch);
-        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, true, false>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        d512_swa_fwd<WindowLeft, true, false><<<grid, kThreads, kSmemBytes, stream>>>(inputs);
-    }
+    launch_d512_paged<WindowLeft, false>(inputs, stream);
 }
 
 template <int WindowLeft>
 void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, false>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
     d512_swa_fwd<WindowLeft, false><<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
+}
+
+template <int WindowLeft>
+void launch_d512(D512SwaParams const& inputs, void* workspace, hggcStream_t stream) {
+    if (!inputs.page_table) {
+        launch_d512_packed<WindowLeft>(inputs, stream);
+    } else if (workspace) {
+        auto* k = static_cast<uint16_t*>(workspace);
+        auto* v = k + d512_swa_workspace_tokens(inputs.total_q, inputs.batch) * kDim;
+        launch_d512_staged<WindowLeft>(inputs, k, v, stream);
+    } else {
+        launch_d512_paged<WindowLeft, true>(inputs, stream);
+    }
 }
 
 }  // namespace flash_d512_detail
@@ -425,20 +490,10 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hgg
     inputs.batch = params.b;
     inputs.page_size = params.page_table ? params.page_size : 0;
     inputs.scale = params.scale_softmax;
-    if (workspace) {
-        auto* k = static_cast<uint16_t*>(workspace);
-        int64_t const tokens = d512_swa_workspace_tokens(inputs.total_q, inputs.batch);
-        if (params.window_size_left == 511) {
-            flash_d512_detail::launch_d512_staged<511>(inputs, k, k + tokens * 512, stream);
-        } else {
-            flash_d512_detail::launch_d512_staged<512>(inputs, k, k + tokens * 512, stream);
-        }
+    if (params.window_size_left == 511) {
+        flash_d512_detail::launch_d512<511>(inputs, workspace, stream);
     } else {
-        if (params.window_size_left == 511) {
-            flash_d512_detail::launch_d512_packed<511>(inputs, stream);
-        } else {
-            flash_d512_detail::launch_d512_packed<512>(inputs, stream);
-        }
+        flash_d512_detail::launch_d512<512>(inputs, workspace, stream);
     }
 }
 #endif
