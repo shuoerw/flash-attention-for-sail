@@ -1921,7 +1921,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             at::Tensor kv_workspace;
             // Short decode and Verify4 queries read paged K/V in the attention
             // kernel. Longer queries amortize gathering the suffix across rows.
-            if (params.page_table && params.seqlen_q > 4) {
+            constexpr int kDirectPagedMaxQueries = 4;
+            if (params.page_table && params.seqlen_q > kDirectPagedMaxQueries) {
                 auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
                 kv_workspace = at::empty({2, tokens, 512}, q.options());
             }

@@ -414,17 +414,12 @@ __global__ void gather_active_suffix(D512SwaParams p, uint16_t* k_dst, uint16_t*
 
 template <int WindowLeft, bool DirectPaged>
 void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
-    if (inputs.cu_q) {
-        auto kernel = d512_swa_fwd<WindowLeft, true, true, DirectPaged>;
-        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
-                                        hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        kernel<<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
-    } else {
-        auto kernel = d512_swa_fwd<WindowLeft, true, false, DirectPaged>;
-        CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
-                                        hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        kernel<<<dim3(inputs.q_length, inputs.batch), kThreads, kSmemBytes, stream>>>(inputs);
-    }
+    auto kernel = inputs.cu_q ? d512_swa_fwd<WindowLeft, true, true, DirectPaged>
+                              : d512_swa_fwd<WindowLeft, true, false, DirectPaged>;
+    dim3 const grid = inputs.cu_q ? dim3(inputs.total_q) : dim3(inputs.q_length, inputs.batch);
+    CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
+                                    hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    kernel<<<grid, kThreads, kSmemBytes, stream>>>(inputs);
 }
 
 template <int WindowLeft>
