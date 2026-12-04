@@ -223,6 +223,9 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     flash::Softmax<2> softmax(p.scale * float(M_LOG2E));
     fill(softmax.row_max, -INFINITY);
     clear(softmax.row_sum);
+    typename flash::Softmax<2>::TensorT pair_start_max, second_tile_sum;
+    clear(second_tile_sum);
+    float first_tile_probabilities[2][8];
 
     #pragma unroll 1
     for (int tile = 0; tile <= last_tile; ++tile) {
@@ -232,7 +235,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         clear(score);
         int const bank = tile & 1;
         int const inactive = bank ^ 1;
-        int const v_addr = v_base + bank * (kKvElements / 8);
+        bool const second_tile = bank != 0;
 
         uint32_t kb[kAtoms][2][4];
         auto load_k = [&](int d) {
@@ -257,12 +260,12 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
             score_smem[i * kThreads + tid] = make_float4(
                 scores[key][v], scores[key][v + 1], scores[key][v + 2], scores[key][v + 3]);
         }
-        // The K readers and score producers have finished. The previous
-        // V slot is free and the current V slot was filled one tile ahead.
+        // K can be prefetched now. Keep the first tile's V until both
+        // probability tiles have been consumed by the second output half.
         __syncthreads();
         if (tile < last_tile) {
             copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride);
-            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride);
+            if (!second_tile) { copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride); }
         }
 
         int const peer = tid ^ kHalfWarpGroup;
@@ -288,49 +291,84 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
                 }
             }
         }
-        auto previous_max = make_fragment_like(softmax.row_max);
-        cute::copy(softmax.row_max, previous_max);
-        auto score_rows = make_tensor(score.data(), flash::convert_layout_acc_rowcol(score.layout()));
-        flash::template reduce_max<false>(score_rows, softmax.row_max);
-
-        // The first tile has no prior softmax contributions to rescale.
-        if (tile != 0 && (softmax.row_max(0) > previous_max(0) || softmax.row_max(1) > previous_max(1))) {
-            flash::Softmax<2>::TensorT scales;
+        if (!second_tile) { cute::copy(softmax.row_max, pair_start_max); }
+        auto scales = softmax.template max_get_scale<false, true>(score);
+        typename flash::Softmax<2>::TensorT pair_scale;
+        if (second_tile) {
+            auto first_tile_sum = make_fragment_like(softmax.row_sum);
+            cute::copy(softmax.row_sum, first_tile_sum);
+            softmax.template online_softmax<true, true>(score);
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
-                float const current_max = softmax.row_max(row) == -INFINITY ? 0.0f : softmax.row_max(row);
-                scales(row) = exp2f((previous_max(row) - current_max) * softmax.softmax_scale_log2);
-                softmax.row_sum(row) *= scales(row);
+                pair_scale(row) = exp2f(
+                    (pair_start_max(row) - softmax.row_max(row)) * softmax.softmax_scale_log2);
+                second_tile_sum(row) = second_tile_sum(row) * pair_scale(row) + softmax.row_sum(row);
             }
-            softmax.rescale_o(out_acc, scales);
+            cute::copy(first_tile_sum, softmax.row_sum);
+        } else {
+            softmax.template online_softmax<false, true>(score);
+            if (tile == last_tile) {
+                #pragma unroll
+                for (int row = 0; row < 2; ++row) { second_tile_sum(row) *= scales(row); }
+            }
         }
-        softmax.template online_softmax<false, true>(score);
-        uint32_t p_reg[2][4];
-        auto p_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&p_reg[0][0])),
-                                  make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
-        flash::convert_type_out(score, p_bf16);
+        auto accumulate_tile = [&](int v_bank, auto const& probabilities) {
+            int const v_addr = v_base + v_bank * (kKvElements / 8);
+            uint32_t p_reg[2][4];
+            auto p_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&p_reg[0][0])),
+                                      make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
+            flash::convert_type_out(probabilities, p_bf16);
 
-        uint32_t vb[2][kAtoms][4];
-        auto load_v = [&](int step) {
-            int const col = step / 8 * 4 + step % 4;
-            int const key = step % 8 / 4;
-            read_matrix<true, false>(vb[key][col], v_addr + operand_offset(col, key));
-        };
-        #pragma hggc mmatiestrictly
-        {
-            #pragma unroll
-            for (int step = 0; step < 4; ++step) { load_v(step); }
-            #pragma unroll
-            for (int step = 0; step < 2 * kAtoms; ++step) {
-                if (step + 4 < 2 * kAtoms) { load_v(step + 4); }
+            uint32_t vb[2][kAtoms][4];
+            auto load_v = [&](int step) {
                 int const col = step / 8 * 4 + step % 4;
                 int const key = step % 8 / 4;
-                mma(output[col], p_reg[key], vb[key][col]);
+                read_matrix<true, false>(vb[key][col], v_addr + operand_offset(col, key));
+            };
+            #pragma hggc mmatiestrictly
+            {
+                #pragma unroll
+                for (int step = 0; step < 4; ++step) { load_v(step); }
+                #pragma unroll
+                for (int step = 0; step < 2 * kAtoms; ++step) {
+                    if (step + 4 < 2 * kAtoms) { load_v(step + 4); }
+                    int const col = step / 8 * 4 + step % 4;
+                    int const key = step % 8 / 4;
+                    mma(output[col], p_reg[key], vb[key][col]);
+                }
             }
+        };
+        auto first_tile_p = make_tensor(make_rmem_ptr(&first_tile_probabilities[0][0]), score.layout());
+        if (d_half == 0 || (tile == last_tile && !second_tile)) {
+            softmax.rescale_o(out_acc, scales);
+            accumulate_tile(bank, score);
+        } else if (!second_tile) {
+            cute::copy(score, first_tile_p);
+        } else {
+            // EKK accumulates the second tile's P·V first for output dimensions
+            // 256–511. Rescale the first tile's probabilities to the pair's
+            // final maximum in FP32 before converting them to BF16.
+            softmax.rescale_o(out_acc, pair_scale);
+            accumulate_tile(bank, score);
+            auto rows = make_tensor(first_tile_p.data(), flash::convert_layout_acc_rowcol(first_tile_p.layout()));
+            #pragma unroll
+            for (int row = 0; row < size<0>(rows); ++row) {
+                #pragma unroll
+                for (int column = 0; column < size<1>(rows); ++column) { rows(row, column) *= scales(row); }
+            }
+            accumulate_tile(inactive, first_tile_p);
+        }
+        if (second_tile && tile < last_tile) {
+            // Wait for the warps reading the first tile's V before
+            // using its shared-memory slot for the next tile.
+            __syncthreads();
+            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride);
         }
         flash::cp_async_wait<0>();
         __syncthreads();
     }
+    #pragma unroll
+    for (int row = 0; row < 2; ++row) { softmax.row_sum(row) += second_tile_sum(row); }
 
     auto final_scale = [&] {
         if (!p.sink) { return softmax.finalize(); }
