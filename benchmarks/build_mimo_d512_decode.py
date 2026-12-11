@@ -11,12 +11,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--wrapper", type=Path)
     args = parser.parse_args()
     source = args.source.resolve()
     output = args.output.resolve()
     sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
     compiler = sdk / "CUDA_SDK/bin/nvcc"
-    wrapper = Path(__file__).resolve().parent / "csrc/mimo_d512_decode_bench.cu"
+    wrapper = (args.wrapper or Path(__file__).resolve().parent / "csrc/mimo_d512_decode_bench.cu").resolve()
     actlize = source / "csrc/actlize/include"
     if not (actlize / "cute/tensor.hpp").is_file():
         parser.error("Initialize the source repository's Actlize submodule first")
@@ -52,6 +53,9 @@ def main():
     revision = subprocess.run(["git", "-c", "safe.directory=" + str(source), "-C", str(source),
                                "rev-parse", "HEAD"], text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
     files = [source / "hopper/flash_fwd_d512_swa.cu", source / "hopper/flash_fwd_d512_swa.h", wrapper]
+    decode_wrapper = Path(__file__).resolve().parent / "csrc/mimo_d512_decode_bench.cu"
+    if decode_wrapper != wrapper:
+        files.append(decode_wrapper)
     manifest = {
         "source": str(source), "revision": revision, "command": command,
         "sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
