@@ -19,9 +19,9 @@ forward tile order, final-tile masking and online softmax rescaling follow
 
 ## Build and verify
 
-Use a clean checkout and a Torch 2.11 PPU environment. Initialize the
-Actlize submodule at `9771215` on a fresh clone. The helper builds **only
-the M890P D512 BF16 inference subset**. Keep it in an isolated environment
+Use a clean checkout and a PPU-enabled Torch environment. Initialize the
+Actlize submodule recorded by this branch on a fresh clone. The helper builds
+**only the M890P D512 BF16 inference subset**. Keep it in an isolated environment
 if other applications depend on FA3 for additional head dimensions or dtypes.
 
 ```bash

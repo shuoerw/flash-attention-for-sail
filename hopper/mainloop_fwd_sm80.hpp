@@ -19,6 +19,9 @@
 #include "paged_kv.h"
 #include "rotary.h"
 #include "utils.h"
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+#include "paired_kv_fwd_sm80.hpp"
+#endif
 #ifdef FLASHATTENTION_QSA_FP8
 #include "qsa/fp8_mma.h"
 #endif
@@ -38,6 +41,7 @@ template <int kNWarps, int Stages, bool Q_in_regs, class TileShape_MNK_, int kHe
 #endif
         bool PackGQA_, bool Split_, class ElementSAux_, bool Is_QSA_=false
           , class QsaConfig = flash::QsaConfig
+          , bool UseDecoupled = false
           >
 struct CollectiveMainloopFwdSm80 {
 
@@ -110,6 +114,20 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    static constexpr bool DecoupledAiu16 = UseDecoupled && PagedKVAiu && kBlockNPagedPerAiuLoad == 16;
+    static constexpr bool DecoupledD256Tuning = UseDecoupled && !Is_FP8
+        && kHeadDim == 256 && kHeadDimV == 256;
+    // Interleave adjacent D64 bands within each K and V tile in TSM.
+    static constexpr bool UseInterleavedKVLayout = DecoupledD256Tuning;
+    static_assert(!DecoupledD256Tuning ||
+                  (kBlockM == 256 && kBlockN == 64 && kNWarps == 16 && kStages == 3),
+                  "D256 tuning requires the M256/N64/W16/S3 decoupled tile");
+#else
+    static constexpr bool DecoupledAiu16 = false;
+    static constexpr bool DecoupledD256Tuning = false;
+    static constexpr bool UseInterleavedKVLayout = false;
+#endif
 
 #ifdef USE_PPU
     // Each warp executes QK. Give every warp the same valid score
@@ -126,9 +144,10 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 
 #ifdef USE_PPU
-    // Keep SM80 QSA on the standard online-softmax rescale path.
+    // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
+    // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
     static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
-        (kBlockM >  16 && (ArchTag::kMinComputeCapability >= 89 || (kHeadDim != 64 && kHeadDim != 192))) ||   // prefill
+        (kBlockM >  16 && (ArchTag::kMinComputeCapability >= 89 || (kHeadDim != 64 && kHeadDim != 192) || (kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2 && !Q_in_regs && !Is_local))) ||   // prefill
         (kBlockM == 16 && (ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256))  // decode
     );
 #endif
@@ -264,9 +283,14 @@ struct CollectiveMainloopFwdSm80 {
     using SmemLayoutAtomQKVSwizzle = SmemLayoutAtomQKV;
 #endif
 
-    using SmemLayoutQ = std::conditional_t<!PackGQA,
+    using SmemLayoutQDefault = std::conditional_t<!PackGQA,
         decltype(tile_to_shape(SmemLayoutAtomQKV{}, select<0, 2>(TileShape_MNK{}))),
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, select<0, 2>(TileShape_MNK{})))>;
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    using SmemLayoutQ = std::conditional_t<DecoupledD256Tuning, D256PairedQLayout::Layout, SmemLayoutQDefault>;
+#else
+    using SmemLayoutQ = SmemLayoutQDefault;
+#endif
     using SmemLayoutK = std::conditional_t<!PagedKV || PagedKVAiu,
         decltype(tile_to_shape(SmemLayoutAtomQKV{}, make_shape(shape<1>(TileShape_MNK{}), shape<2>(TileShape_MNK{}), Int<kStages>{}))),
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, make_shape(shape<1>(TileShape_MNK{}), shape<2>(TileShape_MNK{}), Int<kStages>{})))>;
@@ -313,14 +337,21 @@ struct CollectiveMainloopFwdSm80 {
         ArchTag::kMinComputeCapability >= 89,
         PPU0015_TSM_LD_SWZL<Element, kBlockM, kBlockKGmem, false, false, 1>,
         PPU0010_TSM_LD_SWZL<Element, kBlockM, kBlockKGmem, false, false>>;
-    using SmemCopyOpK = std::conditional_t<
+    using SmemCopyOpKDefault = std::conditional_t<
         ArchTag::kMinComputeCapability >= 89,
         PPU0015_TSM_LD_SWZL<Element, PagedKVAiu ? kBlockNPagedPerAiuLoad : kBlockN, kBlockKGmem, true, false, (PagedKVAiu ? kBlockN / kBlockNPagedPerAiuLoad : 1) * kHeadDim / kBlockKGmem>,
         PPU0010_TSM_LD_SWZL<Element, PagedKVAiu ? kBlockNPagedPerAiuLoad : kBlockN, kBlockKGmem, false, false, (PagedKVAiu ? kBlockN / kBlockNPagedPerAiuLoad : 1) * kHeadDim / kBlockKGmem>>;
-    using SmemCopyOpKVt = std::conditional_t<
+    using SmemCopyOpKVtDefault = std::conditional_t<
         ArchTag::kMinComputeCapability >= 89,
         PPU0015_TSM_LD_SWZL<Element, PagedKVAiu ? kBlockNPagedPerAiuLoad : kBlockN, kBlockKGmem, true, true, (PagedKVAiu ? kBlockN / kBlockNPagedPerAiuLoad : 1) * kHeadDimV / kBlockKGmem>,
         PPU0010_TSM_LD_SWZL<Element, PagedKVAiu ? kBlockNPagedPerAiuLoad : kBlockN, kBlockKGmem, false, true, (PagedKVAiu ? kBlockN / kBlockNPagedPerAiuLoad : 1) * kHeadDimV / kBlockKGmem>>;
+#if FLASHATTENTION_ENABLE_DECOUPLED
+    using SmemCopyOpK = std::conditional_t<UseInterleavedKVLayout, PPU0015_D256_PairedKVLoad<Element, false>, SmemCopyOpKDefault>;
+    using SmemCopyOpKVt = std::conditional_t<UseInterleavedKVLayout, PPU0015_D256_PairedKVLoad<Element, true>, SmemCopyOpKVtDefault>;
+#else
+    using SmemCopyOpK = SmemCopyOpKDefault;
+    using SmemCopyOpKVt = SmemCopyOpKVtDefault;
+#endif
     // TSM reads shared memory only; global QSA K/V loads remain cp.async.
     static constexpr bool QsaTsmQ = QsaConfig::TsmQ && Is_QSA && PackGQA;
     static constexpr bool QsaTsmKV = QsaConfig::TsmKV && Is_QSA && !PagedKVAiu;
@@ -469,12 +500,30 @@ struct CollectiveMainloopFwdSm80 {
         };
         alignas(4096) cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>> smem_q;
     };
-    using TensorStorage = std::conditional_t<Is_QSA_FP8,
+    using TensorStorageBase = std::conditional_t<Is_QSA_FP8,
         std::conditional_t<Share_QV_Smem, QsaTensorStorageSharedQV,
             std::conditional_t<Share_KV_Smem, QsaTensorStorageSharedKV, TensorStorageSeparateQV>>,
         TensorStorageDefault>;
 #else
-    using TensorStorage = TensorStorageDefault;
+    using TensorStorageBase = TensorStorageDefault;
+#endif
+
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    // V reuses the second D128 pair after Q1-Q15 have been loaded into registers.
+    struct CUTE_ALIGNAS(128) TensorStoragePairedQ {
+        union {
+            cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>> smem_q;
+            struct {
+                cute::array_aligned<Element, D256PairedQLayout::ElementsPerPair> q_first_pair;
+                cute::array_aligned<Element, cute::cosize_v<SmemLayoutV>> smem_v;
+            };
+        };
+        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>> smem_k;
+    };
+    using TensorStorage = std::conditional_t<DecoupledD256Tuning, TensorStoragePairedQ, TensorStorageBase>;
+    static_assert(!DecoupledD256Tuning || (Q_in_regs && sizeof(TensorStorage) == 256 * 1024));
+#else
+    using TensorStorage = TensorStorageBase;
 #endif
 
     // Host side kernel arguments
@@ -784,6 +833,12 @@ struct CollectiveMainloopFwdSm80 {
         auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(thread_idx);
 #endif
         Tensor tSsQ = [&]() -> auto {
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (DecoupledD256Tuning) {
+                // Paired Q addresses its swizzled storage directly.
+                return sQ;
+            } else
+#endif
             if constexpr (QsaTsmQ) {
                 return smem_thr_copy_Q.partition_S(make_mix_tensor_like(make_tensor(sQ.data(), make_layout(shape(sQ)))));
             } else if constexpr (!PackGQA) {
@@ -842,6 +897,46 @@ struct CollectiveMainloopFwdSm80 {
         // writing to smem_o.
         // If persistent, need to sync to make sure all threads have finished with smem_o before writing to smem_v
         if constexpr (Share_QV_Smem) { __syncthreads(); }
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+        if constexpr (DecoupledD256Tuning) {
+            auto* smem_q = cute::raw_pointer_cast(sQ.data());
+            auto load_q = [&](auto copy_row_group) {
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    copy_row_group(2 * warp_idx + half);
+                }
+            };
+            if constexpr (!PackGQA) {
+                load_q([&](int row_group) {
+                    int const row = m_block * kBlockM + row_group * D256PairedQLayout::CubeRows;
+                    D256PairedQLayout::copy_row_group(smem_q, cute::raw_pointer_cast(mQ.data()),
+                        gmem_tiled_copy_Q.desc_, row_group, row);
+                });
+            } else {
+                int const ratio = params.qhead_per_khead_divmod.divisor;
+                constexpr int QRowsPerCopy = D256PairedQLayout::CubeRows;
+                // Eight packed rows share one token when the head ratio is a multiple of eight.
+                if (ratio % QRowsPerCopy == 0) {
+                    cute::AiuDesc q_desc;
+                    q_desc.init(nullptr, QRowsPerCopy, kHeadDim, get<0, 0>(params.stride_Q_packed));
+                    load_q([&](int row_group) {
+                        int head;
+                        int const token = params.qhead_per_khead_divmod.divmod(
+                            head, m_block * kBlockM + row_group * QRowsPerCopy);
+                        bool const valid_token = token < seqlen_q;
+                        auto const* src = valid_token ? &mQ(make_coord(head, token), _0{})
+                            : cute::raw_pointer_cast(mQ.data());
+                        // The first out-of-bounds row makes AIU zero-fill this entire group.
+                        D256PairedQLayout::copy_row_group(smem_q, src, q_desc, row_group,
+                            valid_token ? 0 : QRowsPerCopy);
+                    });
+                } else {
+                    using PackGQAt = flash::PackGQAManager<kBlockM, kHeadDim, NumMmaThreads, Element, Is_QSA, QsaConfig>;
+                    PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
+                }
+            }
+        } else
+#endif
         if constexpr (!PackGQA) {
             Tensor tQgQ = gmem_thr_copy_Q.partition_S(gQ);
             Tensor tQsQ = gmem_thr_copy_Q.partition_D(sQ);
@@ -872,12 +967,21 @@ struct CollectiveMainloopFwdSm80 {
         }
         cute::cp_async_fence();
 
+        // With AIU16, all KV copies, including the masked V tail, are partitioned among the producer warps.
+        static constexpr int PagedKVThreads = DecoupledAiu16 ? 128 : NumMmaThreads;
+        int const paged_kv_thread_idx = DecoupledAiu16 ? thread_idx % PagedKVThreads : thread_idx;
 #if defined(USE_PPU) && USE_AIU
-        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, Element, true /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, PagedKVAiu, kBlockNPagedPerAiuLoad, Is_QSA
+        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), PagedKVThreads, Element, true /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, PagedKVAiu, kBlockNPagedPerAiuLoad, Is_QSA
             , QsaConfig
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             , ReuseTokens
 #endif
+#ifndef FA3_HLLM_BUILD
+            , /*UniformAiuPageIds=*/DecoupledAiu16 && kHeadDim == 192 && kHeadDimV == 128
+#else
+            , false /*UniformAiuPageIds*/
+#endif
+            , UseInterleavedKVLayout && PagedKV
             >;
 #else
         using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, Element, true /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, Is_QSA
@@ -895,7 +999,7 @@ struct CollectiveMainloopFwdSm80 {
                     params.ptr_K, params.shape_K, params.stride_K,
                     ptr_V, params.headdim_v, params.stride_V,
                     params.page_size_divmod, params.page_size_divmod,
-                    bidb_kv, bidh_kv, thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
+                    bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
                     0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
                     seqlen_info.offset_q, m_block
                 );
@@ -905,7 +1009,7 @@ struct CollectiveMainloopFwdSm80 {
                     params.ptr_K, params.shape_K, params.stride_K,
                     ptr_V, params.headdim_v, params.stride_K,
                     params.page_size_divmod, params.page_size_divmod,
-                    bidb_kv, bidh_kv, thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
+                    bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
                     0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
                     seqlen_info.offset_q, m_block
                 );
@@ -918,7 +1022,7 @@ struct CollectiveMainloopFwdSm80 {
             ptr_V, params.headdim_v, params.stride_V,
             params.page_size_divmod,
             params.page_size_divmod /*blockN_per_page_size_divmod, not used since we don't use TMA*/,
-            bidb_kv, bidh_kv, thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
+            bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
             0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
             seqlen_info.offset_q, m_block
         );
@@ -931,8 +1035,17 @@ struct CollectiveMainloopFwdSm80 {
                 static constexpr bool EvenN = kBlockN % CUTE_STATIC_V(shape<0>(GmemLayoutAtom{})) == 0;
                 Tensor tKsK_cur = tKsK(_, _, _, smem_pipe_write);
 #if defined(USE_PPU) && USE_AIU
-                flash::copy</*Is_even_MN=*/true>(
-                    gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK);
+#if FLASHATTENTION_ENABLE_DECOUPLED
+                if constexpr (UseInterleavedKVLayout) {
+                    PPU0015_D256_PairedKVLoad<Element, false>::copy_stage(
+                        cute::raw_pointer_cast(sK.data()), mK.data().get(), gmem_tiled_copy_K.desc_,
+                        n_block, smem_pipe_write, warp_idx);
+                } else
+#endif
+                {
+                    flash::copy</*Is_even_MN=*/true>(
+                        gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK);
+                }
 #else
                 // Instead of passing in tKcK, we pass in t0KcK and subtract the offset from the limit
                 // (seqlen_k - n_block * kBlockN). This is because the entries of t0KcK are known at compile time.
@@ -964,8 +1077,17 @@ struct CollectiveMainloopFwdSm80 {
                 // to not overshot kBlockN when writing to smem.
                 Tensor tVgV_cur = tVgV(_, _, _, n_block);
 #if defined(USE_PPU) && USE_AIU
-                flash::copy</*Is_even_MN=*/true>(
-                    gmem_tiled_copy_V, tVgV_cur, tVsV_cur, t0VcV, tVpV);
+#if FLASHATTENTION_ENABLE_DECOUPLED
+                if constexpr (UseInterleavedKVLayout) {
+                    PPU0015_D256_PairedKVLoad<Element, true>::copy_stage(
+                        cute::raw_pointer_cast(sV.data()), gV.data().ptr_.get(), gmem_tiled_copy_V.desc_,
+                        n_block, smem_pipe_write, warp_idx);
+                } else
+#endif
+                {
+                    flash::copy</*Is_even_MN=*/true>(
+                        gmem_tiled_copy_V, tVgV_cur, tVsV_cur, t0VcV, tVpV);
+                }
 #else
                 int const seqlenk_row_limit = seqlen_info.seqlen_k - n_block * kBlockN - get<0>(tVcV(_0{}, _0{}, _0{}));
                 #pragma unroll
@@ -981,7 +1103,8 @@ struct CollectiveMainloopFwdSm80 {
                 }
 #endif
             } else {
-                paged_kv_manager.template load_V<Seqlenk_mask>(n_block, sV(_, _, smem_pipe_write));
+                paged_kv_manager.template load_V<Seqlenk_mask, Seqlenk_mask && UseDecoupled && PagedKVAiu>(
+                    n_block, sV(_, _, smem_pipe_write));
             }
         };
 
@@ -1019,7 +1142,8 @@ struct CollectiveMainloopFwdSm80 {
 
         auto preprocess_Q = [&] {
             if constexpr (!AppendKV) {
-                flash::cp_async_wait<Share_QV_Smem ? 1 : kStages * 2 - 1>();
+                // AIU16 consumers wait for Q without depending on a second commit from K.
+                flash::cp_async_wait<DecoupledAiu16 ? 0 : (Share_QV_Smem ? 1 : kStages * 2 - 1)>();
             } else {
                 if (get<1>(params.shape_rotary) > 0) {  // Apply rotary to Q
                     using Rotary_t = Rotary<kBlockM, kHeadDim, NumMmaThreads, Element, !(Is_causal || Is_local) /*FixedPosition*/>;
@@ -1056,17 +1180,21 @@ struct CollectiveMainloopFwdSm80 {
 
             if constexpr (Q_in_regs) {
                 __syncthreads();
-                Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
-                Tensor tSsQ_copy_view = [&]() -> auto {
-                    if constexpr (QsaTsmQ) {
-                        return smem_thr_copy_Q.partition_S(make_mix_tensor_like(make_tensor(sQ.data(), make_layout(shape(sQ)))));
-                    } else if constexpr (!PackGQA) {
-                        return smem_thr_copy_Q.partition_S(make_mix_tensor_like(sQ));
-                    } else {
-                        return smem_thr_copy_Q.partition_S(sQ);
-                    }
-                }();
-                cute::copy(smem_tiled_copy_Q, tSsQ_copy_view, tSrQ_copy_view);
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+                if constexpr (DecoupledD256Tuning) {
+                    auto const* smem_q = cute::raw_pointer_cast(sQ.data());
+                    // Q0 stays in the first D128 pair until each QK step needs it.
+                    cute::for_each(cute::make_int_sequence<15>{}, [&](auto i) {
+                        constexpr int atom = 1 + decltype(i)::value;
+                        auto q = tSrQ(_, _0{}, Int<atom>{});
+                        D256PairedQLayout::load_fragment<atom>(smem_q, warp_idx, q);
+                    });
+                } else
+#endif
+                {
+                    Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
+                    cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
+                }
             }
         };
 
@@ -1075,14 +1203,42 @@ struct CollectiveMainloopFwdSm80 {
         // If !Share_QV, Smem, we load Q, load all stages of K & V, then (optionally) rotate Q.
 
         if constexpr (Share_QV_Smem) {
-            load_K(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
-            cute::cp_async_fence();
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if (!DecoupledAiu16 || warp_idx < PagedKVThreads / 32)
+#endif
+            {
+                load_K(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
+                cute::cp_async_fence();
+            }
             preprocess_Q();
             __syncthreads();  // Make sure all threads have read smem_q before loading V
         }
 
         // For persistent, make sure all threads have finished reading smem_o
         if constexpr (!Share_QV_Smem) { __syncthreads(); }
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+        int const c_ready_group = UseDecoupled ? __ppu_read_firstlane(thread_idx) / 128 : 0;
+        auto publish_ready = [&](int const slot) {
+            if constexpr (UseDecoupled) {
+                // Epilogue keeps ID1; ready 2..10/free11..13/local14 for S3.
+                __ppu_sched_bound();
+                #pragma unroll
+                for (int consumer = 1; consumer < 4; ++consumer) {
+                    __ppu_barrier_arrive(2 + (consumer - 1) * kStages + slot, 256, 15u);
+                }
+            }
+        };
+        if constexpr (UseDecoupled) {
+            // First PV skips fully invalid V groups, so WG0 alone stages V.
+            if (c_ready_group == 0) {
+                load_V(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
+                cute::cp_async_fence();
+                flash::cp_async_wait<0>();
+                __ppu_barrier_sync(14, 128, 15u);
+                publish_ready(0);
+            }
+        } else
+#endif
         // Note, using the for_each() function here to ensure `stage` is of type Int<x>.
         for_each(make_int_sequence<kStages>{}, [&] (auto stage) {
             static constexpr bool Is_first_stage = CUTE_STATIC_V(stage) == 0;
@@ -1156,6 +1312,9 @@ struct CollectiveMainloopFwdSm80 {
 
         auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type) {
             static constexpr bool Is_first_iter = decltype(is_first_iter_type)::value;
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            static constexpr bool UseScheduledPv = DecoupledD256Tuning && !Is_first_iter;
+#endif
             static constexpr bool TrimHighRows = Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6;
             static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
@@ -1179,8 +1338,38 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
             clear(tSrS);
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            Tensor q0_prefetched = make_tensor_like(tSrQ(_, _0{}, _0{}));
+            if constexpr (DecoupledD256Tuning) {
+                // Q0 is independent of the next KV stage's readiness.
+                asm volatile("" ::: "memory");
+                D256PairedQLayout::load_fragment<0>(cute::raw_pointer_cast(sQ.data()), warp_idx, q0_prefetched);
+                __ppu_sched_bound();
+            }
+#endif
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (UseDecoupled) {
+                if (c_ready_group == 0) {
+                    if (n_block > n_block_min) {
+                        int const local_step = n_block_max - 1 - n_block;
+                        int const next_slot = (smem_pipe_read + 1) % kStages;
+                        if (local_step + 1 >= kStages) {
+                            __ppu_barrier_sync(11 + next_slot, 512, 15u);
+                        }
+                        load_K(n_block - 1, next_slot, cute::false_type{} /*Seqlenk_mask*/);
+                        load_V(n_block - 1, next_slot, cute::false_type{} /*Seqlenk_mask*/);
+                        cute::cp_async_fence();
+                    }
+                } else {
+                    __ppu_barrier_sync(2 + (c_ready_group - 1) * kStages + smem_pipe_read, 256, 15u);
+                }
+            } else
+#endif
             sync();
             auto load_V_next = [&] {
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+                if constexpr (!UseDecoupled) {
+#endif
                 if (n_block - kStages + 1 >= n_block_min) {
                     load_V(n_block - kStages + 1, kStages > 1 ? smem_pipe_write : 0, cute::bool_constant<Is_first_iter && kStages == 1>{} /*Seqlenk_mask*/);
                 }
@@ -1196,6 +1385,9 @@ struct CollectiveMainloopFwdSm80 {
                     }
                 }
 #endif
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+                }
+#endif
             };
             if constexpr (Is_QSA_FP8 && !Share_KV_Smem) { load_V_next(); }
             auto qk_prefetch = [&] {
@@ -1204,6 +1396,13 @@ struct CollectiveMainloopFwdSm80 {
             Tensor tSrQ_cur = cute::conditional_return<Q_in_regs>(tSrQ, thr_mma_qk.partition_fragment_A(sQ));
             Tensor tSrK = thr_mma_qk.partition_fragment_B(sK(_, _, _0{}));
 #ifdef USE_PPU
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (DecoupledD256Tuning) {
+                flash::gemm_sm80_d256_qk_prefetch4(
+                    tSrS, tSrQ_cur, tSrK, tSsK(_, _, _, smem_pipe_read),
+                    tiled_mma_qk, smem_tiled_copy_K, smem_thr_copy_K, q0_prefetched);
+            } else
+#endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad)) {
                 flash::gemm_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDim, kBlockKGmem, Q_in_regs>(
                     tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
@@ -1230,6 +1429,9 @@ struct CollectiveMainloopFwdSm80 {
                 sync_threads();
                 if constexpr (Share_KV_Smem) { load_V_next(); }
             }
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (!UseDecoupled)
+#endif
             smem_pipe_write = smem_pipe_write < kStages - 1 ? smem_pipe_write + 1 : 0;
             scoremod_premask_fn(tSrS);
             if constexpr (Is_QSA_FP8) {
@@ -1329,6 +1531,9 @@ struct CollectiveMainloopFwdSm80 {
                 softmax.template online_softmax_rescale_o_nsplit<Check_inf>(tSrS, tOrO, scale_ptr);
             } else
 #endif
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (!UseScheduledPv)
+#endif
             {
                 if constexpr (Is_QSA_FP8) {
                     // Keep the validated QSA schedule; upstream leaves other paths opt-in.
@@ -1370,7 +1575,13 @@ struct CollectiveMainloopFwdSm80 {
                     return make_tensor(tOrP_acc.data(), make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
                 }
             }();
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (ArchTag::kMinComputeCapability >= 89 && !UseScheduledPv) { convert_type_out(tOrP_acc, tOrP); }
+            // FIXME: Revisit the first-iteration rowsum dependency for D192/V192.
+            // It reduced stack from 160 B to 16 B and latency by about 1% on fixed and packed inputs.
+#else
             if constexpr (ArchTag::kMinComputeCapability >= 89) { convert_type_out(tOrP_acc, tOrP); }
+#endif
 #else
             Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMma>(tSrS.layout()));
             Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
@@ -1392,7 +1603,11 @@ struct CollectiveMainloopFwdSm80 {
             } else {
                 // Fp8PvNsplit defer this sync
                 if constexpr (!Fp8PvNsplit) {
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+                    if constexpr (kStages > 1 && !UseDecoupled) { sync(); }
+#else
                     if constexpr (kStages > 1) { sync(); }
+#endif
                 }
             }
             Tensor tOrV = thr_mma.partition_fragment_B(sVt(_, _, _0{}));
@@ -1404,6 +1619,19 @@ struct CollectiveMainloopFwdSm80 {
             }
 #endif
             if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV))) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (UseDecoupled) {
+                constexpr int VSourceN = UseInterleavedKVLayout ? kBlockN
+                    : (PagedKVAiu ? kBlockNPagedPerAiuLoad : kBlockN);
+                constexpr int VWindow = (UseScheduledPv || (DecoupledAiu16 && !UseInterleavedKVLayout)) ? 4
+                    : (PagedKVAiu && kHeadDim == 192 && kHeadDimV == 192 ? 2 : 0);
+                int const valid_k = Is_first_iter ? seqlen_k - n_block * kBlockN : kBlockN;
+                flash::gemm_rs_sm80_decoupled<kBlockN, VSourceN, kBlockKGmem, kHeadDimV,
+                        VWindow, UseScheduledPv, Check_inf, Is_first_iter>(
+                    tSrS, softmax, tOrP, tOrV, tOsVt(_, _, _, smem_pipe_read),
+                    tOrO, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V, valid_k);
+            } else
+#endif
 #ifdef FLASHATTENTION_QSA_FP8
             if constexpr (Is_QSA_FP8) {
                 // Use FA's hardware b16 V-direct load and pi_k/pi_n mapping.
@@ -1476,14 +1704,14 @@ struct CollectiveMainloopFwdSm80 {
                 // === N-split PV path (fp8_pv_nsplit_design.md) ===
                 // The dead read-stage K buffer serves as the P/scale
                 // broadcast region; K safety was established by the barrier
-                // right after max_get_scale. 
+                // right after max_get_scale.
                 static_assert(kBlockM * kBlockN + kBlockM * int(sizeof(float)) <= kBlockN * kHeadDim * int(sizeof(Element)),
                               "P + scale broadcast region must fit in one K stage");
                 char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
                                  + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
                 // All-gather P into the K stage.
                 flash::write_P_to_smem<kBlockM, kBlockN>(bcast_base, tOrP, warp_idx);
-                // One merged barrier for P visibility and V readiness. 
+                // One merged barrier for P visibility and V readiness.
                 flash::cp_async_wait<kStages * 2 - 2>();
                 __syncthreads();  // P visible to all warps + read-stage V g2s complete
                 // N-split PV: warp w accumulates its own contiguous column
@@ -1502,6 +1730,7 @@ struct CollectiveMainloopFwdSm80 {
             } else
 #endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
+                // FIXME: Prefetching four V fragments reduced BF16 D192/V128 page16 latency by about 1%.
                 flash::gemm_rs_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDimV, kBlockKGmem>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
             } else if constexpr (Fp8VDirect && !Fp8PvNsplit) {
                 // UseTsmLd = (!PagedKV || PagedKVAiu): TSM on the AIU
@@ -1518,6 +1747,19 @@ struct CollectiveMainloopFwdSm80 {
             }
 #else
             flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+#endif
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+            if constexpr (UseDecoupled) {
+                if (c_ready_group > 0) {
+                    __syncwarp();
+                    __ppu_sched_bound();
+                    __ppu_barrier_arrive(11 + smem_pipe_read, 512, 15u);
+                } else if (n_block > n_block_min) {
+                    flash::cp_async_wait<0>();
+                    __ppu_barrier_sync(14, 128, 15u);
+                    publish_ready((smem_pipe_read + 1) % kStages);
+                }
+            } else
 #endif
             if constexpr (Is_QSA_FP8) {
                 sync_threads();
@@ -1565,12 +1807,22 @@ struct CollectiveMainloopFwdSm80 {
                 fwd_step(n_block, local_mask_fn, cute::false_type{} /*is_first_iter*/, cute::bool_constant<Is_local>{} /*check_inf*/);
             }
         }
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+        if constexpr (UseDecoupled) {
+            if (c_ready_group == 0) {
+                int const total_tiles = n_block_max - n_block_min;
+                for (int step = std::max(0, total_tiles - kStages); step < total_tiles; ++step) {
+                    __ppu_barrier_sync(11 + step % kStages, 512, 15u);
+                }
+            }
+        }
+#endif
         float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
         Tensor scores_scale = softmax_finalize_dispatch(v_descale);
 #if defined(USE_PPU) && USE_AIU
         if constexpr (Fp8PvNsplit) {
             // all-gather the final per-row scales through the K buffer,
-            // then rescale the N-split O accumulator. 
+            // then rescale the N-split O accumulator.
             char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data());
             float* scale_ptr = reinterpret_cast<float*>(bcast_base + kBlockM * kBlockN);
             softmax.write_scales_to_smem(scale_ptr, warp_idx, scores_scale);
@@ -1589,6 +1841,307 @@ struct CollectiveMainloopFwdSm80 {
         }
         return true;
     }
+
+#if defined(USE_PPU) && USE_AIU
+    template <typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4,
+              typename TiledMma_, typename TiledCopyA, typename TiledCopyB, typename ThrCopyA, typename ThrCopyB>
+    CUTLASS_DEVICE static void
+    gemm_sm80_hd128_team(Tensor0& acc, Tensor1& tCrA, Tensor2& tCrB, Tensor3 const& tCsA, Tensor4 const& tCsB,
+                         TiledMma_ tiled_mma, TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
+                         ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B) {
+        Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
+        Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
+        cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
+        cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+        #pragma unroll
+        for (int i = 0; i < size<2>(tCrA); ++i) {
+            if (i + 1 < size<2>(tCrA)) {
+                cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
+                cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
+            }
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+            __ppu_sched_bound();
+        }
+    }
+
+    template <typename SharedStorage, typename FrgTensorO, typename Softmax>
+    CUTLASS_DEVICE bool
+    mma_hd128_team(Params const& params, FrgTensorO& output, Softmax& softmax, int tid,
+                   SeqlenInfo_t const& lengths, cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
+                   SharedStorage& storage, int team, int partner_m, bool odd_head) {
+        static_assert(kBlockM == 128 && kBlockN == 64 && kHeadDim == 128 && NumMmaThreads == 128);
+        int const m = get<0>(block_coord), head = get<1>(block_coord), batch = get<2>(block_coord);
+        int const sq = lengths.seqlen_q, sk = lengths.seqlen_k;
+        int const kv_head = params.qhead_per_khead_divmod.divide(head);
+        int const warp = __ppu_read_firstlane((threadIdx.x / 32) & 3);
+        int const first = 8 + 2 * (team & 1);
+        auto const range = BlockMN_t::get_n_block_min_max(lengths, m, batch, 0, 1, params.window_size_left,
+            params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        int const n_min = Is_local ? get<0>(range) : 0;
+        int const n_max = get<1>(range);
+        int const n_tiles = Is_local ? std::max(0, n_max - n_min) : n_max;
+        if (n_tiles <= 0) { return false; }
+        int partner_n_tiles = n_tiles;
+        if (odd_head) {
+            if (partner_m < 0 || partner_m * kBlockM >= sq) {
+                partner_n_tiles = 0;
+            } else {
+                auto const prange = BlockMN_t::get_n_block_min_max(lengths, partner_m, batch, 0, 1,
+                    params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
+                    params.qhead_per_khead_divmod);
+                int const pmin = Is_local ? get<0>(prange) : 0;
+                partner_n_tiles = std::max(0, get<1>(prange) - pmin);
+            }
+        }
+        bool const sync_partner = !odd_head || (partner_n_tiles > 0);
+
+        Tensor sQ = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        Tensor sK = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sV = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        Tensor sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutVt{});
+        int const batch_q = Varlen && params.cu_seqlens_q ? 0 : batch;
+        int const batch_k = Varlen && params.cu_seqlens_k ? 0 : batch;
+        Tensor q = make_tensor(make_gmem_ptr(params.ptr_Q + lengths.offset_q * get<0>(params.stride_Q)),
+                               params.shape_Q_packed, params.stride_Q_packed)(_, _, head, batch_q);
+        Tensor gQ = local_tile(make_mix_tensor_like(q), select<0, 2>(TileShape_MNK{}), make_coord(m, _0{}));
+
+        GmemTiledCopyQ copy_q;
+        copy_q.desc_.init(nullptr, sq, kHeadDim, get<0>(params.stride_Q));
+        auto gQ_copy = copy_q.get_thread_slice(tid);
+
+        // For PagedKV (16-row AIU stripes), four stacked 16x64 swizzled stripes in sK/sV
+        // have the EXACT same TSM byte layout as a single 64x64 swizzled cube (8-row swizzle period),
+        // so QK and PV reuse the exact same PPU0015_TSM_LD_SWZL path.
+        using GmemCopyStructPaged = PPU0015_AIU_LOAD<cute::C<16 * kBlockKGmem * sizeof(Element) * 8>, Element, false, 16, kBlockKGmem>;
+        using GmemTiledCopyPaged = decltype(make_tiled_copy(
+            Copy_Atom<GmemCopyStructPaged, Element>{},
+            Layout<Shape<_1, _1>, Stride<_1, _1>>{},
+            Layout<Shape<_16, Int<kBlockKGmem>>>{}));
+        std::conditional_t<PagedKV, GmemTiledCopyPaged, GmemTiledCopyKV> copy_k, copy_v;
+        if constexpr (PagedKV) {
+            copy_k.desc_.init(nullptr, 16, kHeadDim, get<0>(params.stride_K));
+            copy_v.desc_.init(nullptr, 16, kHeadDimV, get<0>(params.stride_V));
+        } else {
+            copy_k.desc_.init(nullptr, sk, kHeadDim, get<0>(params.stride_K));
+            copy_v.desc_.init(nullptr, sk, kHeadDim, get<0>(params.stride_V));
+        }
+        auto tKsK_p = copy_k.get_thread_slice(PagedKV ? warp * 32 : tid).partition_D(sK(_, _, _0{}));
+        auto tVsV_p = copy_v.get_thread_slice(PagedKV ? warp * 32 : tid).partition_D(sV(_, _, _0{}));
+        Element const* k_base_p = PagedKV ? (params.ptr_K + int64_t(kv_head) * get<2>(params.stride_K)) : nullptr;
+        Element const* v_base_p = PagedKV ? (params.ptr_V + int64_t(kv_head) * get<2>(params.stride_V)) : nullptr;
+        int64_t const k_page_stride = get<3>(params.stride_K);
+        int64_t const v_page_stride = get<3>(params.stride_V);
+        int64_t const k_row_stride = get<0>(params.stride_K);
+        int64_t const v_row_stride = get<0>(params.stride_V);
+#if !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
+        int const* page_table_b = PagedKV ? (params.ptr_pagetable + batch * get<0>(params.stride_pagetable)) : nullptr;
+#else
+        static_assert(!PagedKV, "HD128 paged team does not support FA3_HLLM_USE_ADDR");
+        int const* page_table_b = nullptr;
+#endif
+        int cur_page = 0, cur_page_off = 0;
+
+        auto load_k = [&](int n) {
+            if constexpr (PagedKV) {
+                int const token = n * kBlockN + warp * 16;
+                int const page_idx = params.page_size_divmod.divmod(cur_page_off, token);
+                cur_page = __ld_smem(&page_table_b[page_idx]);
+                Element const* k_ptr = k_base_p + int64_t(cur_page) * k_page_stride + int64_t(cur_page_off) * k_row_stride;
+                Tensor mK_cur = make_tensor(make_gmem_ptr(k_ptr), make_shape(Int<16>{}, Int<kHeadDim>{}), make_stride(k_row_stride, _1{}));
+                Tensor mK_cur_copy = cute::tiled_divide(make_mix_tensor_like(mK_cur), Shape<_16, Int<kBlockKGmem>>{})(_, _0{}, _);
+                cute::copy(copy_k, mK_cur_copy, tKsK_p(_, warp, _));
+            } else {
+                if (warp == 0) {
+                    Tensor k_d = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
+                                             params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
+                    Tensor gK = local_tile(make_mix_tensor_like(k_d), select<1, 2>(TileShape_MNK{}), make_coord(n, _0{}));
+                    cute::copy(copy_k, copy_k.get_thread_slice(tid).partition_S(gK), tKsK_p);
+                }
+            }
+        };
+        auto load_v = [&](int n) {
+            if constexpr (PagedKV) {
+                Element const* v_ptr = v_base_p + int64_t(cur_page) * v_page_stride + int64_t(cur_page_off) * v_row_stride;
+                Tensor mV_cur = make_tensor(make_gmem_ptr(v_ptr), make_shape(Int<16>{}, Int<kHeadDimV>{}), make_stride(v_row_stride, _1{}));
+                Tensor mV_cur_copy = cute::tiled_divide(make_mix_tensor_like(mV_cur), Shape<_16, Int<kBlockKGmem>>{})(_, _0{}, _);
+                cute::copy(copy_v, mV_cur_copy, tVsV_p(_, warp, _));
+            } else {
+                if (warp == 0) {
+                    Tensor v_d = make_tensor(make_gmem_ptr(params.ptr_V + lengths.offset_k * get<0>(params.stride_V)),
+                                             params.shape_K, params.stride_V)(_, _, kv_head, batch_k);
+                    Tensor gV = local_tile(make_mix_tensor_like(v_d), select<2, 1>(TileShape_MNK_PV{}), make_coord(n, _0{}));
+                    cute::copy(copy_v, copy_v.get_thread_slice(tid).partition_S(gV), tVsV_p);
+                }
+            }
+        };
+        if (warp == 0) { cute::copy(copy_q, gQ_copy.partition_S(gQ), gQ_copy.partition_D(sQ)); }
+        cute::cp_async_fence();
+        if constexpr (PagedKV) {
+            // Branchless prologue for the first (highest-index) K/V tile:
+            // If tok0 >= sk, clamp to token 0 (always a valid allocated page) with dim_h = min(16, sk),
+            // so AIU loads finite values and hardware zero-pads any remaining rows without any branch or SMEM clear loop!
+            int const tok0 = (n_max - 1) * kBlockN + warp * 16;
+            bool const in_bounds = tok0 < sk;
+            int const tok_safe = in_bounds ? tok0 : 0;
+            int const page_idx0 = params.page_size_divmod.divmod(cur_page_off, tok_safe);
+            cur_page = __ld_smem(&page_table_b[page_idx0]);
+            Element const* k_ptr0 = k_base_p + int64_t(cur_page) * k_page_stride + int64_t(cur_page_off) * k_row_stride;
+            Tensor mK_cur0 = make_tensor(make_gmem_ptr(k_ptr0), make_shape(Int<16>{}, Int<kHeadDim>{}), make_stride(k_row_stride, _1{}));
+            cute::copy(copy_k, cute::tiled_divide(make_mix_tensor_like(mK_cur0), Shape<_16, Int<kBlockKGmem>>{})(_, _0{}, _), tKsK_p(_, warp, _));
+            cute::cp_async_fence();
+            copy_v.desc_.dim_h = in_bounds ? std::min(16, sk - tok0) : std::min(16, sk);
+            load_v(n_max - 1);
+            copy_v.desc_.dim_h = 16;
+            cute::cp_async_fence();
+        } else {
+            load_k(n_max - 1);
+            cute::cp_async_fence();
+            load_v(n_max - 1);
+            cute::cp_async_fence();
+        }
+
+        TiledMma tiled_mma;
+        auto thr = tiled_mma.get_slice(tid);
+        using QLoad = PPU0015_TSM_LD_SWZL<Element, kBlockM, kBlockKGmem, false, false, 1>;
+        using KLoad = PPU0015_TSM_LD_SWZL<Element, kBlockN, kBlockKGmem, true, false, kHeadDim / kBlockKGmem>;
+        auto q_copy = make_tiled_copy_A(Copy_Atom<QLoad, Element>{}, tiled_mma);
+        auto k_copy = make_tiled_copy_B(Copy_Atom<KLoad, Element>{}, tiled_mma);
+        auto q_slice = q_copy.get_thread_slice(warp * 32);
+        auto k_slice = k_copy.get_thread_slice(warp * 32);
+        Tensor tQsQ = q_slice.partition_S(make_mix_tensor_like(sQ));
+        Tensor tKs = k_slice.partition_S(make_mix_tensor_like(sK));
+        Tensor q_frag = thr.partition_fragment_A(sQ);
+        Tensor k_frag = thr.partition_fragment_B(sK(_, _, _0{}));
+        Tensor v_frag = thr.partition_fragment_B(sVt(_, _, _0{}));
+        Tensor scores = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
+        Tensor p_frag = make_tensor_like<Element>(make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout())));
+        auto qk = [&] {
+            clear(scores);
+            gemm_sm80_hd128_team(scores, q_frag, k_frag, tQsQ, tKs(_, _, _, 0),
+                tiled_mma, q_copy, k_copy, q_slice, k_slice);
+        };
+        using VLoad = PPU0015_TSM_LD_SWZL<Element, kBlockN, kBlockKGmem, true, true, kHeadDimV / kBlockKGmem>;
+        auto v_copy = make_tiled_copy_B(Copy_Atom<VLoad, Element>{}, tiled_mma);
+        auto v_slice = v_copy.get_thread_slice(warp * 32);
+        Tensor tVs = v_slice.partition_S(make_mix_tensor_like(sVt));
+        auto pv = [&] {
+            // Let the compiler schedule V TSM->VReg loads generally across all shapes/dtypes.
+            flash::gemm_rs_sm80(output, p_frag, v_frag, tVs(_, _, _, 0), tiled_mma, v_copy, v_slice);
+        };
+
+        auto convert_p = [&] {
+            Tensor probs = make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout()));
+            convert_type_out(probs, p_frag);
+        };
+        // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
+        auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
+        auto begin = [&](int phase) {
+            if (sync_partner && (team >= 2 || phase > 0)) { __ppu_barrier_sync(first + (team >= 2), 2 * NumMmaThreads, 0); }
+        };
+        auto end = [&](int phase) {
+            if (sync_partner && (team < 2 || phase < n_tiles)) { __ppu_barrier_arrive(first + (team < 2), 2 * NumMmaThreads, 0); }
+        };
+        int n = n_max - 1;
+        clear(output);
+        begin(0);
+        flash::cp_async_wait<1>();
+        sync();
+        qk();
+        sync();
+        if (n > n_min) { load_k(n - 1); }
+        cute::cp_async_fence();
+        end(0);
+        flash::Mask<kBlockM, kBlockN, false, TiledMma> mask(
+            tid, sq, sk, params.window_size_left, params.window_size_right, 0,
+            params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        auto apply_mask = [&](int n_block) {
+            if constexpr (Is_local) {
+                Tensor cS = cute::make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{});
+                Tensor tScS = thr.partition_C(cS);
+                Tensor t0ScS = tiled_mma.get_slice(_0{}).partition_C(cS);
+                Tensor tScS_rc = make_tensor(tScS.data(), convert_layout_acc_rowcol(tScS.layout()));
+                Tensor t0ScS_rc = make_tensor(t0ScS.data(), convert_layout_acc_rowcol(t0ScS.layout()));
+                Tensor scores_rc = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+                int const col_off = get<1>(tScS_rc(_0{}, _0{}));
+                int const sk_lim = sk - n_block * kBlockN - col_off;
+                int const base = 1 + sk_lim - sq;
+                #pragma unroll
+                for (int r = 0; r < size<0>(scores_rc); ++r) {
+                    int const row = get<0>(tScS_rc(r, _0{})) + m * kBlockM;
+                    int const lim_r = __viaddmin_s32(row, base + params.window_size_right, sk_lim);
+                    int const lim_l = row + base - 1 - params.window_size_left;
+                    #pragma unroll
+                    for (int c = 0; c < size<1>(scores_rc); ++c) {
+                        int const col = int(get<1>(t0ScS_rc(r, c)));
+                        if (col >= lim_r || col < lim_l) { scores_rc(r, c) = -INFINITY; }
+                    }
+                }
+            } else {
+                mask.template apply<true, Is_causal, false>(scores, m, n_block);
+            }
+        };
+        apply_mask(n);
+        softmax.template max_get_scale_skip<true, true>(scores);
+        softmax.template online_softmax<true, true>(scores);
+        convert_p();
+        int const masked_right = !(Is_causal || Is_local) ? n_max : BlockMN_t::get_n_block_min_causal_local_mask(
+            lengths, m, n_min, params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        int const masked_left = !Is_local ? n_min : BlockMN_t::get_n_block_min_before_local_mask(
+            lengths, m, n_min, params.window_size_left, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (--n; n >= n_min; --n) {
+            int const phase = n_max - 1 - n;
+            flash::cp_async_wait<1>();
+            begin(phase);
+            pv();
+            flash::cp_async_wait<0>();
+            sync();
+            load_v(n);
+            cute::cp_async_fence();
+            qk();
+            sync();
+            if (n > n_min) { load_k(n - 1); }
+            cute::cp_async_fence();
+            end(phase);
+            if constexpr (Is_causal || Is_local) {
+                if (n >= masked_right || (Is_local && n < masked_left)) {
+                    apply_mask(n);
+                    auto scales = softmax.template max_get_scale<false, true>(scores);
+                    softmax.template online_softmax<false, true>(scores);
+                    softmax.rescale_o(output, scales);
+                    convert_p();
+                    continue;
+                }
+            }
+            auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+            softmax.template online_softmax<false, true>(scores);
+            if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
+            convert_p();
+        }
+        begin(n_tiles);
+        flash::cp_async_wait<1>();
+        sync();
+        pv();
+        end(n_tiles);
+        if (odd_head) {
+            if (sync_partner && n_tiles < partner_n_tiles) {
+                if (team < 2) {
+                    for (int p = n_tiles + 1; p <= partner_n_tiles; ++p) {
+                        __ppu_barrier_sync(first, 2 * NumMmaThreads, 0);
+                        __ppu_barrier_arrive(first + 1, 2 * NumMmaThreads, 0);
+                    }
+                } else {
+                    for (int p = n_tiles; p < partner_n_tiles; ++p) {
+                        __ppu_barrier_arrive(first, 2 * NumMmaThreads, 0);
+                        __ppu_barrier_sync(first + 1, 2 * NumMmaThreads, 0);
+                    }
+                }
+            }
+        }
+        softmax.rescale_o(output, softmax.finalize());
+        return true;
+    }
+#endif
 
     template <typename SharedStorage>
     CUTLASS_DEVICE bool

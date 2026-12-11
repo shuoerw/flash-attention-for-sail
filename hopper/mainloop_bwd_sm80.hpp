@@ -46,7 +46,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   CUTE_HOST_DEVICE static void
   copy(void *frag_ptr, void *smem_base, int coord_w, int coord_h, int cube_in_stage = 0, int stage = 0)
   {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     const int lbo = SHUFFLING_GAIT ? (cube_in_stage & 1 ? LBO-1 : LBO+1) : LBO;
     // Accumulate the element offset in 32-bit, then form the address once, so the
     // hoisted per-copy addresses cost one sreg instead of an sreg pair.
@@ -77,7 +77,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   CUTE_HOST_DEVICE static void
   copy(void *frag_ptr, void *smem_base, int coord_h, int coord_w, int cube_in_stage = 0, int stage = 0)
   {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     const int sbo = SHUFFLING_GAIT ? (coord_h >= 64 ? SBO - (CUBE_H * BlockW * (int)sizeof(Element) >> 4) : SBO + (CUBE_H * BlockW * (int)sizeof(Element) >> 4)) : SBO;
     // Accumulate the element offset in 32-bit, then form the address once, so the
     // hoisted per-copy addresses cost one sreg instead of an sreg pair.
@@ -154,13 +154,13 @@ struct Copy_Traits<PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, 
 // ============================================================================
 
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800) && defined(USE_PPU) && USE_AIU
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 100) && defined(USE_PPU) && USE_AIU
 #define PPU1v0_R2S_SLICE_LAYOUT 1
 #else
 #define PPU1v0_R2S_SLICE_LAYOUT 0
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890) && defined(USE_PPU) && USE_AIU
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ == 150) && defined(USE_PPU) && USE_AIU
 #define PPU1v5_R2S_SLICE_LAYOUT 1
 #else
 #define PPU1v5_R2S_SLICE_LAYOUT 0
@@ -200,6 +200,9 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
+        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+        && std::is_same_v<Element, cutlass::bfloat16_t>;
 
     using SeqlenInfo_t = flash::SeqlenInfoQK<Varlen, kBlockM>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local>;
@@ -305,6 +308,13 @@ struct CollectiveMainloopBwdSm80 {
     // it would strand is instead loaded from the S-gemm hook. Keep the two locked together.
     static_assert(!Stagger_dQ_dV || Load_dO_in_S,
                   "the [dK][dQ][dV] reorder assumes dO is loaded from the S-gemm hook (single-buffered sdO)");
+
+    // hdim64 64x128 tile: K and V are the same for every m_block of the CTA, so copy them to
+    // registers once instead of re-reading them from smem in the S and dP gemms. The dQ atomics
+    // are then issued from the k-steps of the dK gemm, so they overlap the MMA instead of
+    // trailing the iteration. Local masking needs the registers back (it spills otherwise).
+    static constexpr bool KV_in_regs =
+        kHeadDim == 64 && kBlockM == 64 && kBlockN == 128 && kStages > 1 && !SdP_swapAB && !V_in_regs && !Is_local;
 
     using AtomLayoutSdP = std::conditional_t<
         !SdP_swapAB,
@@ -731,6 +741,7 @@ struct CollectiveMainloopBwdSm80 {
         int const* const cu_seqlens_k = nullptr;
         int const* const seqused_q = nullptr;
         int const* const seqused_k = nullptr;
+        int dq_flag_m_blocks = 0;
     };
 
     // Device side kernel params
@@ -766,6 +777,7 @@ struct CollectiveMainloopBwdSm80 {
         int const *const cu_seqlens_k = nullptr;
         int const *const seqused_q = nullptr;
         int const *const seqused_k = nullptr;
+        int dq_flag_m_blocks = 0;
     };
 
     static Params
@@ -795,7 +807,7 @@ struct CollectiveMainloopBwdSm80 {
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.num_batch, args.dq_semaphore,
-                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k};
+                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k, args.dq_flag_m_blocks};
     }
 
     template <typename SharedStorage, typename FrgTensordKV>
@@ -831,14 +843,27 @@ struct CollectiveMainloopBwdSm80 {
         // per (m_block, batch, head), mirroring the SM90 mainloop. The semaphore is zeroed by the
         // backward preprocess kernel and indexed exactly the same way there.
         //
+        // With a full window every valid KV block contributes to every Q tile.
         // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
         // participating CTA also participates in that m_block and the counter can reach n_block.
         int const dq_num_batch = params.num_batch;
         int const dq_num_head = get<2>(params.shape_Q);
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
+        int const dq_m_stride = HeadMajorDqFlags ? 1 : dq_num_batch * dq_num_head;
+        auto const dq_bh = static_cast<int64_t>(bidb) * dq_num_head + bidh;
         int *dq_lock_ptr = !Deterministic ? nullptr
-            : params.dq_semaphore + bidb * dq_num_head + bidh;
+            : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+        static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && !Is_local
+            && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+            && std::is_same_v<Element, cutlass::bfloat16_t>;
+#else
+        static constexpr bool UseCursor = false;
+#endif
+        int64_t const cursor_stride = int64_t(dq_num_batch) * dq_num_head;
+        int64_t const cursor_index = int64_t(n_block) * cursor_stride + bidb * dq_num_head + bidh;
+        int covered_until = 0;  // Only lane 0 of warp 0 consumes this value.
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sdO = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdO{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -1551,6 +1576,16 @@ struct CollectiveMainloopBwdSm80 {
         clear(tdKrdK);
         clear(tdVrdV);
 
+        auto tSrK_kv = cute::conditional_return<KV_in_regs>(mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sK), nullptr);
+        if constexpr (KV_in_regs) {
+            flash::cp_async_wait<0>();
+            __syncthreads();
+            Tensor tSrK_copy_view = smem_thr_copy_KV.retile_D(tSrK_kv);
+            Tensor tdPrV_copy_view = smem_thr_copy_KV.retile_D(tdPrV);
+            cute::copy(smem_tiled_copy_KV, tSsK, tSrK_copy_view);
+            cute::copy(smem_tiled_copy_KV, tdPsV, tdPrV_copy_view);
+        }
+
         auto bwd_step = [&](int m_block, auto mask_fn) {
             Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             clear(tSrS);
@@ -1560,10 +1595,10 @@ struct CollectiveMainloopBwdSm80 {
             flash::cp_async_wait<(kStages > 1) ? 1 : 0>();
             __syncthreads();
             Tensor tSrQ = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sQ(_, _, _0{}));
-            Tensor tSrK = mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sK);
+            Tensor tSrK = cute::conditional_return<KV_in_regs>(tSrK_kv, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sK));
             // if (cute::thread0()) { print(tiled_mma_SdP); print(tSrS); printf("\n"); print(tSrQ); printf("\n"); print(tSrK); printf("\n"); print(tSsQ); printf("\n"); print(tSsK); printf("\n"); }
             /** recompute s=Q*K^T */
-            flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, SdP_swapAB>(
+            flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB>(
                 tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr) /*hook*/);
             Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(make_fragment_like(tSsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
@@ -1606,8 +1641,8 @@ struct CollectiveMainloopBwdSm80 {
             __syncthreads();
             auto hook = cute::conditional_return<(kStages > 1)>(load_Q_next, nullptr);
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
-            Tensor tdPrV_cur = cute::conditional_return<V_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
-            flash::gemm_sm80<false /*A_in_regs*/, V_in_regs, SdP_swapAB>(
+            Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
+            flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB>(
                 tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             Tensor tLSErdPsum = cute::conditional_return<!ShuffledPsum>(make_fragment_like(tSsdPsum(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
@@ -1688,13 +1723,13 @@ struct CollectiveMainloopBwdSm80 {
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (Deterministic) {
+                if constexpr (Deterministic && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
                     // and race on the dQ atomicAdd.
                     DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_num_batch * dq_num_head, n_block);
+                                       m_block * dq_m_stride, n_block);
                 }
                 Tensor tdQrdQ = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
                 clear(tdQrdQ);
@@ -1708,7 +1743,9 @@ struct CollectiveMainloopBwdSm80 {
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                 static_assert(CUTE_STATIC_V(size(tdQrdQ_atomic)) == CUTE_STATIC_V(size(tdQgdQaccum(_, _, 0))));
-                if constexpr (Use_CVT_SWZL_LD) {
+                if constexpr (KV_in_regs) {
+                    return tdQrdQ;  // the caller issues the atomics from the dK gemm
+                } else if constexpr (Use_CVT_SWZL_LD) {
                     // SHUFFLING_GAIT causes bit3<->bit6 headdim swap in K's SMEM load.
                     // MMA acc[0..3] (first half after retile_S) belongs to one 48x8 tile,
                     // acc[4..7] (second half) belongs to the partner warp's 48x8 tile.
@@ -1790,6 +1827,27 @@ struct CollectiveMainloopBwdSm80 {
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
                 __syncthreads();
+                if constexpr (Deterministic && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                    // One acquiring poller per CTA. The full-CTA barrier is outside
+                    // the staggered region, so both halves have matching barriers.
+                    // dQ still commits in exactly the original n_block order.
+                    if constexpr (UseCursor) {
+                        if (thread_idx == 0 && n_block > 0) {
+                            int const needed = m_block + 1;
+                            if (covered_until < needed) {
+                                int const* pred = params.dq_semaphore + cursor_index - cursor_stride;
+                                do {
+                                    asm volatile ("ppu.ld.global.acquire.gpu.b32 %0, [%1];\n"
+                                                  : "=r"(covered_until) : "l"(pred) : "memory");
+                                } while (covered_until < needed);
+                            }
+                        }
+                        __syncthreads();
+                    } else {
+                        cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
+                    }
+                }
                 if (thread_idx >= NumMmaThreads / 2) {
                     do_mma_dQ(load_Q_next);
                     do_mma_dV(nullptr);
@@ -1804,8 +1862,20 @@ struct CollectiveMainloopBwdSm80 {
                 do_mma_dV(nullptr);
                 __syncthreads();  // make sure sdS is written
                 // If kStages == 1, we want to do Mma_dK first so we can start loading Q for the next iteration
-                if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
-                do_mma_dK(cute::conditional_return<(kStages > 1)>(nullptr, load_dO_next));
+                if constexpr (KV_in_regs) {
+                    Tensor tdQrdQ = do_mma_dQ(load_dO_next);
+                    Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
+                    Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
+                    do_mma_dK([&] (int k, int num_k) {
+                        #pragma unroll
+                        for (int i = k * size(tdQrdQ_atomic) / num_k; i < (k + 1) * size(tdQrdQ_atomic) / num_k; ++i) {
+                            atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
+                        }
+                    });
+                } else {
+                    if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
+                    do_mma_dK(cute::conditional_return<(kStages > 1)>(nullptr, load_dO_next));
+                }
                 if constexpr (kStages == 1) {
                     __syncthreads();
                     do_mma_dQ(load_Q_next);
@@ -1831,8 +1901,31 @@ struct CollectiveMainloopBwdSm80 {
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                    if constexpr (Stagger_dQ_dV && !Is_local
+                                  && ArchTag::kMinComputeCapability == 89
+                                  && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+                                  && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                        // Same full first-warp synchronization as arrive_inc().
+                        cutlass::detail::SyncwarpSync::sync();
+                        if (thread_idx == 0) {
+                            int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
+                            int const next = UseCursor ? mb + 1 : n_block + 1;
+                            // Dense publishes the last completed Q tile plus one. Packed
+                            // publishes the next KV contributor to this Q tile. The GPU
+                            // fence orders all writes preceding the full-CTA barrier.
+                            asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                            asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                          :: "l"(flag), "r"(next) : "memory");
+                        }
+                    } else {
+                        DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                              mb * dq_m_stride);
+                    }
+#else
                     DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                          mb * dq_num_batch * dq_num_head);
+                                          mb * dq_m_stride);
+#endif
                 }
             }
         };
@@ -1854,7 +1947,23 @@ struct CollectiveMainloopBwdSm80 {
             ? m_block_max
             : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
-        auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); };
+        auto mask_fn = [&](auto& tSrS, int m_block) {
+            if constexpr (Deterministic && Is_causal && !Is_local && !Has_softcap
+                          && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
+                          && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
+                          && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                // All columns are valid and even the first query row can see
+                // the last key. Mask::apply would leave every score unchanged.
+                // Keep the original mask for partial K tiles and unequal-length
+                // causal boundaries, and avoid duplicating the full bwd_step.
+                if ((n_block + 1) * kBlockN <= seqlen_k
+                    && m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k) {
+                    return;
+                }
+            }
+            mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations,
+                                Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block);
+        };
         CUTLASS_PRAGMA_NO_UNROLL
         for (; m_block < m_block_max_before_local_mask; ++m_block) {
             bwd_step(m_block, mask_fn);

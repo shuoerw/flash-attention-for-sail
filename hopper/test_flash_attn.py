@@ -1148,6 +1148,91 @@ def test_flash_attn_combine(num_splits, seqlen, d, dtype):
     # pytorch_profiler(flash_attn_combine, out_partial, lse_partial)
     # pytorch_profiler(torch.sum, out_partial)
 
+@pytest.mark.skipif(DISABLE_BACKWARD, reason="backward is disabled")
+@pytest.mark.parametrize("d", [d for d in (64, 96) if d in COMPILED_HDIMS])
+@pytest.mark.parametrize("softcap", [0.0] + ([] if DISABLE_SOFTCAP else [15.0]))
+@pytest.mark.parametrize("seqlen", [1, 113, 1153])
+def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
+    # torch.compile sizes the backward scratch from the fake op, so it must match mha_bwd's tile.
+    from flash_attn_interface import _flash_attn_backward_fake
+    q, k, v, out, dout = (torch.randn(2, seqlen, 4, d, device="cuda", dtype=torch.bfloat16) for _ in range(5))
+    lse = torch.randn(2, 4, seqlen, device="cuda", dtype=torch.float32)
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    real = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, dq, dk, dv, softcap=softcap)[3]
+    fake = _flash_attn_backward_fake(dout, q, k, v, out, lse, softcap=softcap)
+    assert fake.shape == real.shape
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
+@pytest.mark.parametrize("kv_heads", [2, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
+def test_flash_attn_hd128_cross_attention(kv_heads, dtype):
+    torch.manual_seed(42)
+    heads, d = 4, 128
+    sq = 3 * 128 * torch.cuda.get_device_properties("cuda").multi_processor_count + 1
+    sk = sq + 2048
+    qkv = torch.randn(1, sk, 3, heads, d, device="cuda", dtype=dtype)
+    q, k, v = qkv[:, :sq, 0], qkv[:, :, 1, :kv_heads], qkv[:, :, 2, :kv_heads]
+    out, lse, *_ = flash_attn_func(q, k, v, return_attn_probs=True)
+    rows = [0, 127, 128, sq // 2, sq - 1]
+    head_ids = torch.arange(heads, device=q.device) // (heads // kv_heads)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q[:, rows].float(), k[:, :, head_ids].float()) / math.sqrt(d)
+    ref = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(dim=-1), v[:, :, head_ids].float())
+    torch.testing.assert_close(out[:, rows].float(), ref, rtol=1e-2, atol=5e-4)
+    torch.testing.assert_close(lse[:, :, rows], scores.logsumexp(dim=-1), rtol=1e-5, atol=2e-4)
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
+@pytest.mark.parametrize("heads,kv_heads,causal,window", [
+    (16, 16, False, (-1, -1)),
+    (16, 4, True, (-1, 0)),
+    (14, 14, False, (-1, -1)),
+    (7, 7, False, (-1, -1)),
+    (16, 8, False, (512, 0)),
+])
+@pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
+def test_flash_attn_hd128_team_stagger(heads, kv_heads, causal, window, dtype):
+    torch.manual_seed(17)
+    b, s, d = 2, 4096, 128
+    q = torch.randn(b, s, heads, d, device="cuda", dtype=dtype)
+    k = torch.randn(b, s, kv_heads, d, device="cuda", dtype=dtype)
+    v = torch.randn(b, s, kv_heads, d, device="cuda", dtype=dtype)
+    out = flash_attn_func(q, k, v, causal=causal, window_size=window)
+    out_ref, _ = attention_ref(q.float(), k.float(), v.float(), causal=causal, window_size=window)
+    tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
+    assert (out.float() - out_ref).abs().max().item() < tol
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128 or DISABLE_PAGEDKV, reason="requires SM89 HD128 paged KV")
+@pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
+def test_flash_attn_hd128_paged_team(dtype):
+    torch.manual_seed(23)
+    sq, sk, h, hk, d, page_size = 4097, 8193, 16, 4, 128, 16
+    num_pages = (sk + page_size - 1) // page_size
+    q = torch.randn(sq, h, d, device="cuda", dtype=dtype)
+    k_cache = torch.randn(num_pages, page_size, hk, d, device="cuda", dtype=dtype)
+    v_cache = torch.randn(num_pages, page_size, hk, d, device="cuda", dtype=dtype)
+    perm = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    cu_q = torch.tensor([0, sq], device="cuda", dtype=torch.int32)
+    seqused_k = torch.tensor([sk], device="cuda", dtype=torch.int32)
+    from flash_attn_interface import flash_attn_with_kvcache
+    out = flash_attn_with_kvcache(
+        q, k_cache, v_cache, cache_seqlens=seqused_k, cu_seqlens_q=cu_q, max_seqlen_q=sq,
+        page_table=perm.unsqueeze(0), causal=True,
+    )
+    k_lin = k_cache[perm].reshape(-1, hk, d)[:sk]
+    v_lin = v_cache[perm].reshape(-1, hk, d)[:sk]
+    rows = [0, 127, 128, sq // 2, sq - 1]
+    head_ids = torch.arange(h, device=q.device) // (h // hk)
+    scores = torch.einsum("qhd,khd->hqk", q[rows].float(), k_lin[:, head_ids].float()) / math.sqrt(d)
+    key_idx = torch.arange(sk, device=q.device)[None, None, :]
+    row_idx = torch.tensor(rows, device=q.device)[None, :, None]
+    scores = scores.masked_fill(key_idx > row_idx + (sk - sq), float("-inf"))
+    ref = torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v_lin[:, head_ids].float())
+    tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
+    assert (out[rows].float() - ref).abs().max().item() < tol
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

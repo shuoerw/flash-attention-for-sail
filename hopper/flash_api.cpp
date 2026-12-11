@@ -8,10 +8,13 @@
 #endif // FA3_HLLM_BUILD
 
 #include <cmath>
+#include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <limits>
 #ifdef USE_PPU
 // Host dispatch only needs type identities; keep native half headers out of
 // PyTorch's CUDA-compatible host translation unit.
@@ -26,6 +29,7 @@ struct float_e4m3_t;
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
+#include "flash_fwd_hd128_dispatch.h"
 #endif
 #include "flash_fwd_d512_swa.h"
 #include "static_switch.h"
@@ -482,6 +486,7 @@ template <int Arch, int Split, bool PagedKVNonTMA, bool PackGQA, bool Has_softca
 void run_mha_fwd_qsa(Flash_fwd_params &params, hggcStream_t stream) {
 #ifndef FLASHATTENTION_DISABLE_HDIM256
     TORCH_CHECK(params.d == 256 && params.dv == 256, "QSA only supports head dim 256");
+    TORCH_CHECK(PackGQA || params.seqlen_q <= 1, "Multi-query QSA requires a packed GQA kernel");
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     if constexpr (PagedKVNonTMA && PackGQA && !Has_softcap) {
         if (run_qsa(params, stream)) { return; }
@@ -630,6 +635,9 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 }
 
 inline bool get_pack_gqa(Flash_fwd_params const& params) {
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    if (should_use_hd128_team(params) || should_use_hd128_paged_team(params)) { return false; }
+#endif
 #if defined(USE_PPU) && USE_AIU
     if ((params.is_local && params.h > params.h_k) || params.num_splits > 1) { return true; }
 #else
@@ -1055,7 +1063,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif // FA3_HLLM_BUILD
         , std::optional<at::Tensor> s_aux_ = {} // (h)
         , bool qsa_allow_aiu = false
+        , bool deterministic = false
         ) {
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     bool is_sm89 = (dprops->major == 8) && (dprops->minor == 9);
@@ -1073,7 +1085,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
     TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -1110,6 +1122,10 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // contract); it is meaningless for a dense per-page table and must not be passed there.
     TORCH_CHECK(!qsa_allow_aiu || qsa_page_table,
                 "qsa_allow_aiu is only meaningful for a QSA page_table (total_q, 1, topk)");
+    TORCH_CHECK(!deterministic || qsa_page_table,
+                "deterministic KV-cache attention requires a QSA page_table");
+    bool const deterministic_qsa = qsa_page_table && (deterministic || at::globalContext().deterministicAlgorithms());
+    if (deterministic_qsa && num_splits <= 0) { num_splits = 1; }
 
     at::Tensor cu_seqlens_q;
     bool const is_varlen_q = cu_seqlens_q_.has_value();
@@ -1331,6 +1347,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
     auto opts = q.options();
     auto out_type = q_type == at::ScalarType::Float8_e4m3fn ? at::ScalarType::BFloat16 : q_type;
+    bool const hd128_sm89 = is_sm89 && !is_fp8 && head_size == 128 && head_size_v == 128;
     at::Tensor out;
     if (out_.has_value()) {
         out = out_.value();
@@ -1341,6 +1358,23 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_v);
         } else {
             CHECK_SHAPE(out, total_q, num_heads, head_size_v);
+        }
+        if (hd128_sm89) {
+            // Check byte ranges: DLPack views may overlap without sharing an ATen Storage.
+            auto byte_range = [](const at::Tensor& tensor) {
+                auto begin = reinterpret_cast<std::uintptr_t>(tensor.const_data_ptr());
+                auto size = at::detail::computeStorageNbytes(tensor.sizes(), tensor.strides(), tensor.element_size());
+                return std::make_pair(begin, begin + size);
+            };
+            const auto output_range = byte_range(out);
+            auto overlaps_output = [&](const at::Tensor& input) {
+                auto [begin, end] = byte_range(input);
+                return begin < output_range.second && output_range.first < end;
+            };
+            // Other tiles in the CTA grid may still read overlapping input memory.
+            if (overlaps_output(q) || overlaps_output(k) || overlaps_output(v)) {
+                out = seqused_q_.has_value() ? out.clone() : at::empty_like(out);
+            }
         }
     } else {
         out = !is_varlen_q
@@ -1354,11 +1388,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
 
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
-
-    at::Tensor d512_out_view;
 #ifdef FLASHATTENTION_PPU_D512_SWA
     if (d512_swa) {
         // AIU operands need 16-byte aligned row origins. Normalize only layouts
@@ -1375,7 +1404,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         k = aligned_operand(k);
         v = aligned_operand(v);
         if (!out.is_contiguous() || (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0) {
-            d512_out_view = out;
             // Preserve rows outside seqused_q when the caller supplies output.
             out = out.clone(at::MemoryFormat::Contiguous);
         }
@@ -1401,6 +1429,13 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         TORCH_CHECK(workspace_ptr != nullptr, "workspace_ptr can't be nullptr in fa3 hllm build");
     }
 #endif // FA3_HLLM_BUILD
+
+    if ((deterministic_qsa || hd128_sm89) && seqused_q_.has_value()) {
+        // The kernel skips padded query rows. Preserve a caller-provided output;
+        // define those rows when we allocated the result ourselves.
+        if (!out_.has_value()) { out.zero_(); }
+        softmax_lse.fill_(-std::numeric_limits<float>::infinity());
+    }
 
     Flash_fwd_params params;
     set_params_fprop(params,
@@ -1554,11 +1589,31 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef USE_PPU
     params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
 #endif
+    if (kv_batch_idx_.has_value()) {
+        auto kv_batch_idx = kv_batch_idx_.value();
+        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
+        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
+        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
+    }
+
+    if (s_aux_.has_value()) {
+        auto s_aux = s_aux_.value();
+        TORCH_CHECK(s_aux.scalar_type() == (d512_swa ? at::ScalarType::Float : at::ScalarType::BFloat16),
+                    "D512 SWA requires FP32 sink. Other head dimensions require BF16 sink.");
+        CHECK_DEVICE(s_aux);
+        CHECK_SHAPE(s_aux, num_heads);
+        CHECK_CONTIGUOUS(s_aux);
+        params.s_aux_ptr = s_aux.data_ptr();
+    } else {
+        params.s_aux_ptr = nullptr;
+    }
+
     // Always enable PackGQA for Split, and get_pack_gqa requires params.num_splits to decide
     params.pack_gqa = d512_swa || (pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params));
 #ifdef USE_PPU
-    // QSA packs one query's GQA heads into each tile, including MHA (group 1).
-    if (params.is_qsa && params.is_e4m3) { params.pack_gqa = true; }
+    // QSA assigns one sparse table row to each query tile. The packed layout
+    // maps each tile to one query even when the GQA group size is one.
+    if (params.is_qsa && (params.is_e4m3 || params.seqlen_q > 1)) { params.pack_gqa = true; }
 #endif
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT)
@@ -1769,13 +1824,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if (kv_batch_idx_.has_value()) {
-        auto kv_batch_idx = kv_batch_idx_.value();
-        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
-        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
-        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
-    }
-
     at::Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = at::ScalarType::Float;
     if (params.num_splits > 1) {
@@ -1813,6 +1861,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         }
 #endif // FA3_HLLM_BUILD
 
+        // An empty split writes only its LSE. The partials are exposed to callers,
+        // so give every slot a defined value before the split kernels run.
+        if (deterministic_qsa) {
+            out_accum.zero_();
+            softmax_lse_accum.fill_(-std::numeric_limits<float>::infinity());
+        }
         params.is_fp32 = false;
         params.oaccum_ptr = out_accum.data_ptr();
         params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
@@ -1854,18 +1908,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             params.v_descale_ptr = nullptr;
         }
-    }
-
-    if(s_aux_.has_value()) {
-        auto s_aux = s_aux_.value();
-        TORCH_CHECK(s_aux.scalar_type() == (d512_swa ? at::ScalarType::Float : at::ScalarType::BFloat16),
-                    "D512 SWA requires FP32 sink. Other head dimensions require BF16 sink.");
-        CHECK_DEVICE(s_aux);
-        CHECK_SHAPE(s_aux, num_heads);
-        CHECK_CONTIGUOUS(s_aux);
-        params.s_aux_ptr = s_aux.data_ptr();
-    } else {
-        params.s_aux_ptr = nullptr;
     }
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL
@@ -1968,10 +2010,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 #endif // FA3_HLLM_BUILD
 #endif
-    if (d512_out_view.defined()) {
-        d512_out_view.copy_(out);
-        out = d512_out_view;
-    }
+    if (out_.has_value() && !out.is_same(*out_)) { out = out_->copy_(out); }
     return {out, softmax_lse, out_accum, softmax_lse_accum};
 }
 
@@ -2156,7 +2195,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // either unless it is a multiple of the real tile, e.g. round_multiple(203, 128) = 256
     // is smaller than round_multiple(203, 96) = 288.  So mirror the kernel exactly:
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
-    //       64      128,  64           128,  64
+    //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
     //      128       64,  96            48, 128
     //      192       64,  64           128, 128
@@ -2168,11 +2207,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // at runtime to the Arch == 80 tile, so mirror that fallback here too.
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
-    int const kBlockM = head_size_rounded <= 64 ? 128
+    bool const hdim64_softcap = softcap > 0.0;
+    int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
         : (head_size_rounded <= 96 ? 64
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 48 : 64)
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
-    int const kBlockN = head_size_rounded <= 64 ? 64
+    int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 128 : 96)
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128)
@@ -2402,7 +2442,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
     // Will be zero'ed out in the backward preprocess kernel
-    at::Tensor dq_semaphore = torch::empty({(seqlen_q + kBlockM - 1) / kBlockM, batch_size, num_heads}, opts.dtype(torch::kInt32));
+    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
+    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+    bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
+        && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
+    at::Tensor dq_semaphore = use_cursor
+        ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
+        : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
     at::Tensor dk_semaphore, dv_semaphore;
     if (num_heads_k != num_heads && params.deterministic) {
@@ -2436,6 +2482,168 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     }
 
     return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
+            at::Tensor out, at::Tensor softmax_lse, at::Tensor indices,
+            at::Tensor cu_seqlens_q, int64_t max_seqlen_q,
+            std::optional<at::Tensor> seqused_k,
+            std::optional<double> softmax_scale, bool causal, bool deterministic) {
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FLASHATTENTION_DISABLE_BACKWARD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FA3_HLLM_BUILD)
+    CHECK_DEVICE(q);
+    const at::cuda::CUDAGuard device_guard(q.device());
+    auto dprops = at::cuda::getCurrentDeviceProperties();
+    const int arch = dprops->major * 10 + dprops->minor;
+    TORCH_CHECK(arch == 89, "QSA backward requires PPU 1.5 (SM89), got SM", arch);
+    const auto dtype = q.scalar_type();
+    TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf,
+                "QSA backward requires BF16 or FP16 inputs");
+#ifdef FLASHATTENTION_DISABLE_FP16
+    TORCH_CHECK(dtype != at::kHalf, "This flash attention build does not support FP16");
+#endif
+    for (const auto& tensor : {dout, k, v, out, softmax_lse, indices, cu_seqlens_q}) {
+        TORCH_CHECK(tensor.device() == q.device(), "QSA backward tensors must share the same device");
+    }
+    TORCH_CHECK(q.dim() == 3 && q.size(2) == 256,
+                "QSA backward Q must have shape (total_q, heads, 256)");
+    TORCH_CHECK(k.dim() == 4 && k.size(3) == 256 && v.sizes() == k.sizes(),
+                "QSA backward K/V must have shape (num_pages, page_size, kv_heads, 256)");
+    TORCH_CHECK(k.size(0) > 0 && k.size(1) > 0 && k.size(2) > 0 && q.size(1) > 0,
+                "QSA backward requires nonempty physical KV pool and heads");
+    TORCH_CHECK(q.size(1) % k.size(2) == 0 && q.size(1) / k.size(2) <= 32,
+                "QSA backward requires a GQA ratio between 1 and 32");
+    for (const auto& tensor : {dout, q, k, v, out}) {
+        TORCH_CHECK(tensor.scalar_type() == dtype && tensor.stride(-1) == 1,
+                    "QSA backward inputs must have matching dtype and contiguous last dimension");
+    }
+    TORCH_CHECK(dout.sizes() == q.sizes() && out.sizes() == q.sizes(),
+                "QSA backward dout/out must match Q shape");
+    TORCH_CHECK(softmax_lse.scalar_type() == at::kFloat && softmax_lse.dim() == 2,
+                "QSA backward LSE must be FP32 with shape (heads, total_q)");
+    CHECK_SHAPE(softmax_lse, q.size(1), q.size(0));
+    TORCH_CHECK(indices.scalar_type() == at::kInt && indices.dim() == 3
+                    && indices.size(0) == q.size(0) && indices.size(1) == 1
+                    && indices.stride(2) == 1,
+                "QSA backward indices must be int32 (total_q, 1, topk) with contiguous last dimension");
+    TORCH_CHECK(cu_seqlens_q.scalar_type() == at::kInt && cu_seqlens_q.dim() == 1
+                    && cu_seqlens_q.numel() >= 2 && cu_seqlens_q.is_contiguous(),
+                "QSA backward requires contiguous int32 cu_seqlens_q");
+    const int64_t batch = cu_seqlens_q.numel() - 1;
+    for (int64_t size : {q.size(0), q.size(1), k.size(0), k.size(1), k.size(2),
+                         indices.size(2), batch, max_seqlen_q}) {
+        TORCH_CHECK(size >= 0 && size < std::numeric_limits<int>::max(),
+                    "QSA backward dimension is outside the int32 range");
+    }
+    if (seqused_k.has_value()) {
+        const auto& lengths = seqused_k.value();
+        TORCH_CHECK(lengths.device() == q.device() && lengths.scalar_type() == at::kInt
+                        && lengths.dim() == 1 && lengths.numel() == batch && lengths.is_contiguous(),
+                    "QSA backward cache lengths must be contiguous int32 (batch,) on the same device");
+    }
+    const double scale = softmax_scale.value_or(1.0 / std::sqrt(256.0));
+    TORCH_CHECK(std::isfinite(scale) && std::abs(scale) <= std::numeric_limits<float>::max(),
+                "QSA backward softmax_scale must be finite and representable in FP32");
+
+    auto dq = at::empty(q.sizes(), q.options());
+    auto dk = at::empty(k.sizes(), k.options());
+    auto dv = at::empty(v.sizes(), v.options());
+    auto dq_accum = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
+    auto dk_accum = at::zeros(k.sizes(), k.options().dtype(at::kFloat));
+    auto dv_accum = at::zeros(v.sizes(), v.options().dtype(at::kFloat));
+    auto lse = softmax_lse.contiguous();
+    Flash_bwd_params params{};
+    params.q_ptr = q.data_ptr();
+    params.k_ptr = k.data_ptr();
+    params.v_ptr = v.data_ptr();
+    params.o_ptr = out.data_ptr();
+    params.do_ptr = dout.data_ptr();
+    params.q_row_stride = q.stride(0);
+    params.q_head_stride = q.stride(1);
+    params.k_batch_stride = k.stride(0);
+    params.k_row_stride = k.stride(1);
+    params.k_head_stride = k.stride(2);
+    params.v_batch_stride = v.stride(0);
+    params.v_row_stride = v.stride(1);
+    params.v_head_stride = v.stride(2);
+    params.v_dim_stride = 1;
+    params.o_row_stride = out.stride(0);
+    params.o_head_stride = out.stride(1);
+    params.do_row_stride = dout.stride(0);
+    params.do_head_stride = dout.stride(1);
+    params.dq_ptr = dq.data_ptr();
+    params.dk_ptr = dk.data_ptr();
+    params.dv_ptr = dv.data_ptr();
+    params.dq_accum_ptr = dq_accum.data_ptr();
+    params.dk_accum_ptr = dk_accum.data_ptr();
+    params.dv_accum_ptr = dv_accum.data_ptr();
+    params.softmax_lse_ptr = lse.data_ptr();
+    params.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
+    params.page_table = indices.data_ptr<int>();
+    params.page_table_batch_stride = indices.stride(0);
+    params.is_causal = causal && seqused_k.has_value();
+    params.seqused_k = params.is_causal ? seqused_k.value().data_ptr<int>() : nullptr;
+    params.b = batch;
+    params.total_q = q.size(0);
+    params.seqlen_q = max_seqlen_q;
+    params.seqlen_k = indices.size(2);
+    params.page_size = k.size(1);
+    params.num_pages = k.size(0);
+    params.h = q.size(1);
+    params.h_k = k.size(2);
+    params.d = params.dv = 256;
+    params.scale_softmax = scale;
+    params.is_bf16 = dtype == at::kBFloat16;
+    params.is_qsa = true;
+    params.deterministic = deterministic || at::globalContext().deterministicAlgorithms();
+    params.arch = arch;
+    params.num_sm = dprops->multiProcessorCount;
+    auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+    // The caller supplies valid sparse indices and sequence metadata.
+    // Grouped MMA assumes finite operands, and deterministic 10Q requires sorted unique prefixes.
+    int const planes = params.deterministic ? qsa_deterministic_kv_planes(params) : 0;
+    if (planes > 0) {
+        auto dk_planes = at::zeros({planes, k.numel()}, q.options().dtype(at::kFloat));
+        auto dv_planes = at::zeros_like(dk_planes);
+        run_qsa_bwd_planes(params, planes, dk_planes.data_ptr<float>(), dv_planes.data_ptr<float>(), stream);
+    } else if (params.deterministic) {
+        // Bound temporary FP32 gradients independently of sequence length and KV pool size.
+        constexpr int cols = QsaBackwardTileBatch::kCols;
+        constexpr int max_tiles = 512;
+        int64_t const tiles_per_row = (indices.size(2) + cols - 1) / cols;
+        int64_t const kv_rows = q.size(0) * k.size(2);
+        TORCH_CHECK(tiles_per_row == 0 || kv_rows <= INT64_MAX / tiles_per_row,
+                    "QSA backward tile count exceeds int64 range");
+        int64_t const total_tiles = kv_rows * tiles_per_row;
+        int const capacity = std::min<int64_t>(max_tiles, total_tiles);
+        if (capacity) {
+            int const group = params.h / params.h_k;
+            auto q_partials = at::empty({capacity, group, 256}, q.options().dtype(at::kFloat));
+            auto k_partials = at::empty({capacity, cols, 256}, q.options().dtype(at::kFloat));
+            auto v_partials = at::empty_like(k_partials);
+            auto keys = at::empty({capacity * cols}, q.options().dtype(at::kLong));
+            for (int64_t first = 0; first < total_tiles; ) {
+                int const count = std::min<int64_t>(capacity, total_tiles - first);
+                QsaBackwardTileBatch batch{first, count, keys.data_ptr<int64_t>(), q_partials.data_ptr<float>(),
+                                           k_partials.data_ptr<float>(), v_partials.data_ptr<float>()};
+                compute_qsa_bwd_tiles(params, batch, stream);
+                // Equal physical destinations retain their original (query, slot) order,
+                // including repeated page-table entries within a single query.
+                auto [sorted, order] = at::sort(keys.narrow(0, 0, count * cols), std::optional<bool>(true), 0);
+                reduce_qsa_bwd_tiles(params, batch, sorted.data_ptr<int64_t>(), order.data_ptr<int64_t>(), stream);
+                first += count;
+            }
+        }
+    } else {
+        auto tile_counter = at::zeros({}, q.options().dtype(at::kInt));
+        params.tile_count_semaphore = tile_counter.data_ptr<int>();
+        run_qsa_bwd(params, stream);
+    }
+    convert_qsa_bwd(params, stream);
+    return {dq, dk, dv};
+#else
+    TORCH_CHECK(false, "This build does not support PPU QSA backward");
+#endif
 }
 
 std::tuple<at::Tensor, at::Tensor>
@@ -2730,7 +2938,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "bool? pack_gqa = None,"
         "int sm_margin = 0,"
         "Tensor? s_aux = None,"
-        "bool qsa_allow_aiu = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "bool qsa_allow_aiu = False,"
+        "bool deterministic = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
@@ -2754,6 +2963,11 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "float softcap = 0.0,"
         "bool deterministic = False,"
         "int sm_margin = 0) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+    m.def("qsa_bwd("
+        "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
+        "Tensor indices, Tensor cu_seqlens_q, int max_seqlen_q,"
+        "Tensor? seqused_k = None, float? softmax_scale = None,"
+        "bool causal = False, bool deterministic = False) -> (Tensor, Tensor, Tensor)");
     m.def("fwd_combine("
         "Tensor out_partial,"
         "Tensor lse_partial,"
@@ -2789,6 +3003,7 @@ TORCH_LIBRARY(flash_attn_3, m) {
 TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
     m.impl("fwd", &mha_fwd);
     m.impl("bwd", &mha_bwd);
+    m.impl("qsa_bwd", &mha_qsa_bwd);
     m.impl("fwd_combine", &mha_combine);
     m.impl("get_scheduler_metadata", &mha_fwd_get_scheduler_metadata);
 }
