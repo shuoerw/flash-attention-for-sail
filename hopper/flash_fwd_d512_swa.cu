@@ -101,26 +101,10 @@ __device__ __forceinline__ int operand_offset(int dim_atom, int key_atom) {
 
 __device__ __forceinline__ void load_paged_tile(
         uint16_t* dst, uint16_t const* src, int64_t token_stride, int64_t page_stride,
-        int const* table, int page_size, int start, int valid_rows, int warp) {
+        int const* table, int page_size, int start, int valid_rows) {
     static_assert(kTileN <= 64);
     int const shift = page_size == 64 ? 6 : 7;
-    int const in_page = start & (page_size - 1);
-    int const prefix = min(valid_rows, page_size - in_page);
-    int const first_page = __ldg(table + (start >> shift));
-    auto const* page = src + int64_t(first_page) * page_stride;
-    auto* destination = dst + warp * kTileN * kCubeW;
-    uint32_t const address = static_cast<uint32_t>(__cvta_generic_to_shared(destination));
-    uint64_t const stride_w = token_stride * 2;
-    uint64_t const stride_n = stride_w * page_size;
-    // Each 32-row tile spans at most two pages. AIU copies the first
-    // contiguous run. The tail uses the same swizzle and zero-fills padding.
-    asm volatile(
-        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
-        "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
-        :: "r"(address), "l"(page), "r"(kDim), "r"(page_size), "r"(1),
-           "r"(kCubeW), "r"(prefix), "r"(1), "l"(stride_w), "l"(stride_n),
-           "r"(warp * kCubeW), "r"(in_page), "r"(0), "r"(0));
-    for (int i = prefix * (kDim / 8) + threadIdx.x; i < kTileN * kDim / 8; i += kThreads) {
+    for (int i = threadIdx.x; i < kTileN * kDim / 8; i += kThreads) {
         int const row = i / (kDim / 8);
         int const col = (i % (kDim / 8)) * 8;
         bool const valid = row < valid_rows;
@@ -189,7 +173,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         if constexpr (DirectPaged) {
             load_paged_tile(dst, src, token_stride, page_stride,
                 p.page_table + int64_t(batch) * p.page_table_stride, p.page_size,
-                k_start + row, min(kTileN, valid_end - row), warp);
+                k_start + row, min(kTileN, valid_end - row));
         } else {
             src += int64_t(k_start + row) * token_stride;
             load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);

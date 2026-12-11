@@ -1,7 +1,8 @@
-# MiMo D512 sliding-window attention on M890P
+# MiMo D512 asynchronous-copy loader comparison
 
-This branch builds on `D512-accurate` at `67ec38c`. The FA3 Python API is
-unchanged. For BF16, 64 query heads, one KV head, D512, left window 511 or
+This branch records a controlled paged-loader comparison. See
+[measurements and limitations](../benchmarks/MIMO_D512_LOADERS.md). The clean
+`D512-accurate` implementation remains the production baseline. The FA3 Python API is unchanged. For BF16, 64 query heads, one KV head, D512, left window 511 or
 512, and 64- or 128-token pages, the dispatcher uses the following paths.
 
 | Input | KV access |
@@ -11,9 +12,9 @@ unchanged. For BF16, 64 query heads, one KV head, D512, left window 511 or
 | Packed variable-length K/V | Original packed kernel |
 
 For variable-length queries the dispatch uses the supplied maximum query
-length. Each 32-row tile copies its first contiguous part with AIU. If the
-tile crosses a page boundary, asynchronous vector copies fill the remaining
-rows using the same shared-memory layout. Invalid rows are zero-filled. The
+length. Each 32-key block uses per-thread 16-byte asynchronous vector copies, with
+page translation and the existing shared-memory swizzle. Invalid keys are
+zero-filled. Packed and staged input paths retain AIU copying. The
 forward tile order, final-tile masking and online softmax rescaling follow
 `D512-accurate`. Use that revision as the numerical reference.
 
