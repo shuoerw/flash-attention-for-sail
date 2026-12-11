@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--window-left", type=int, default=512, choices=(511, 512))
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--iterations", type=int, default=32)
-    parser.add_argument("--peak-tflops", type=float, default=407.0)
+    parser.add_argument("--peak-tflops", type=float, default=415.0)
     parser.add_argument("--seed", type=int, default=4319)
     parser.add_argument("--no-sink", action="store_true")
     parser.add_argument("--trace", type=Path)
@@ -136,7 +136,7 @@ def main():
         "kv_length": args.kv_length, "page_size": args.page_size, "window_left": args.window_left,
         "heads": HEADS, "dimension": DIM, "seed": args.seed,
         "iterations": args.iterations, "rounds": args.rounds, "sink": not args.no_sink,
-        "peak_reference_tflops": args.peak_tflops, "peak_reference_kind": "measured BF16 MMA ceiling",
+        "peak_reference_tflops": args.peak_tflops, "peak_reference_kind": "BF16 reference ceiling",
         "library_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in (args.baseline, args.candidate) if p is not None},
     }, args.output)

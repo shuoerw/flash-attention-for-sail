@@ -114,8 +114,8 @@ def main():
           "device": properties.name, "sm_count": properties.multi_processor_count,
           "occupancy_ctas_per_sm": dict(zip(["packed", "direct", "staged"], [x.value for x in counts])),
           "shared_memory_bytes_per_cta": 112 * 1024, "threads_per_cta": 256,
-          "num_splits": 1, "torch": torch.__version__, "peak_reference_tflops": 407.0,
-          "peak_reference_kind": "measured BF16 MMA ceiling", "iterations": args.iterations,
+          "num_splits": 1, "torch": torch.__version__, "peak_reference_tflops": 415.0,
+          "peak_reference_kind": "BF16 reference ceiling", "iterations": args.iterations,
           "rounds": args.rounds, "seed": 4319,
           "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest()}, args.output)
     q = rand(4096, HEADS, DIM)
@@ -185,7 +185,7 @@ def main():
               "queries": variant.queries, "keys_per_request": variant.keys,
               "ctas": variant.batch * variant.queries, "median_us": latency,
               "useful_flops": variant.flops, "useful_tflops": tflops,
-              "mfu_percent": tflops / 407.0 * 100, "samples_us": samples[name],
+              "mfu_percent": tflops / 415.0 * 100, "samples_us": samples[name],
               "graph_output_bitwise_stable": True}, args.output)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                             torch.profiler.ProfilerActivity.CUDA]) as profile:

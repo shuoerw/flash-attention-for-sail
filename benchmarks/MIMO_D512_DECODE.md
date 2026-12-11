@@ -10,7 +10,7 @@ Measured on one idle M890P GPU with 39 SMs, PPU SDK 2.2.1 and Torch 2.13. Baseli
 
 These are native GPU kernel measurements with preallocated buffers, not model end-to-end latency or Python API latency. Each sample replays a CUDA Graph containing 32 calls; report the median of nine samples with rotating variant order after warmup. Split timings include both partial attention and the merge. The staged control includes KV gathering. Correctness checks run outside timing.
 
-Useful FLOPs = `2 × B × Q × 64 × 513 × (512 + 512)`. MFU here uses the same **407 TF/s measured BF16 MMA ceiling** as the PPU report; this is not a vendor rated peak. The H200 report uses its separate 989.5 TF/s rated dense BF16 peak, so those percentages have different denominators.
+Useful FLOPs = `2 × B × Q × 64 × 513 × (512 + 512)`. MFU here uses the same **415 TF/s BF16 reference ceiling** as the PPU report; this is not a vendor rated peak. The H200 report uses its separate 989.5 TF/s rated dense BF16 peak, so those percentages have different denominators.
 
 ## Results
 
@@ -18,14 +18,14 @@ Each cell is **latency in µs / MFU**. B is requests; Q is query positions per r
 
 | Workload | Unsplit direct | Split 2 | Split 4 | Split 8 |
 | --- | --- | --- | --- | --- |
-| B1 × Q1 | 63.19 / 0.26% | 46.54 / 0.36% | 34.63 / 0.48% | 29.20 / 0.57% |
-| B1 × Q4 | 63.02 / 1.05% | 46.61 / 1.42% | 34.23 / 1.93% | 29.39 / 2.25% |
-| B4 × Q4 | 63.31 / 4.18% | 48.35 / 5.47% | 42.66 / 6.20% | 58.77 / 4.50% |
-| B16 × Q4 | 80.69 / 13.10% | 110.12 / 9.60% | 139.69 / 7.57% | 193.32 / 5.47% |
-| B32 × Q1 | 66.60 / 7.94% | 62.59 / 8.45% | 79.77 / 6.63% | 110.07 / 4.80% |
-| B32 × Q4 | 154.18 / 13.72% | 205.47 / 10.29% | 250.68 / 8.44% | 358.52 / 5.90% |
+| B1 × Q1 | 63.19 / 0.26% | 46.54 / 0.35% | 34.63 / 0.47% | 29.20 / 0.55% |
+| B1 × Q4 | 63.02 / 1.03% | 46.61 / 1.39% | 34.23 / 1.89% | 29.39 / 2.21% |
+| B4 × Q4 | 63.31 / 4.10% | 48.35 / 5.36% | 42.66 / 6.08% | 58.77 / 4.41% |
+| B16 × Q4 | 80.69 / 12.85% | 110.12 / 9.42% | 139.69 / 7.42% | 193.32 / 5.36% |
+| B32 × Q1 | 66.60 / 7.78% | 62.59 / 8.28% | 79.77 / 6.50% | 110.07 / 4.71% |
+| B32 × Q4 | 154.18 / 13.45% | 205.47 / 10.09% | 250.68 / 8.27% | 358.52 / 5.78% |
 
-At B32 × Q4, the staged unsplit control takes **120.98 µs / 17.48% MFU**, including gathering, versus **154.18 µs / 13.72%** for direct paged reads. Its output and LSE are bitwise equal to the direct baseline. At B1 × Q4, the staged control takes 36.07 µs; split 8 takes 29.39 µs.
+At B32 × Q4, the staged unsplit control takes **120.98 µs / 17.14% MFU**, including gathering, versus **154.18 µs / 13.45%** for direct paged reads. Its output and LSE are bitwise equal to the direct baseline. At B1 × Q4, the staged control takes 36.07 µs; split 8 takes 29.39 µs.
 
 Split-KV helps small grids but does not fix the utilization gap at B16/B32 × Q4. At B32 × Q4, split 2 adds a 32 MiB FP32 partial-output write and a 32 MiB read for the merge. The trace measures roughly **178.84 µs partial attention + 25.87 µs merge**; the unsplit kernel is about 153.16 µs in that same trace. Splitting does not reduce the attention arithmetic, and its extra output traffic and duplicated setup are not offset at this batch size.
 
@@ -50,3 +50,5 @@ python benchmarks/bench_mimo_d512_decode.py --baseline /path/to/baseline.so --ca
 ```
 
 Expose exactly one idle GPU. The benchmark refuses to overwrite results. `benchmarks/run_mimo_d512_if_idle.py` can supervise a named container and stop only that container if an unrelated GPU job appears. Build and public-API tests use `hopper/build_mimo_d512.sh` and the commands in `hopper/MIMO_D512.md`.
+
+MFU uses the corrected **415 TF/s** denominator. Archived original timing logs are preserved; `*.mfu415.jsonl` files contain recalculated MFU with identical measured latencies and useful TF/s.
