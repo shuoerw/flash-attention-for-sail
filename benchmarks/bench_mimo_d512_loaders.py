@@ -8,6 +8,7 @@ from pathlib import Path
 import statistics
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from bench_mimo_d512_decode import Variant, emit
@@ -34,7 +35,7 @@ def inputs(config, lengths=None):
 def oracle(tensors, config, ids):
     q, k, v, sink, table, lengths = tensors
     sizes = lengths.cpu().tolist()
-    cpu_sink = sink.cpu() if sink is not None else None
+    cpu_sink = sink.cpu().numpy() if sink is not None else None
     outputs, lse = [], []
     for index in ids:
         batch, query = divmod(index, config.queries)
@@ -46,13 +47,18 @@ def oracle(tensors, config, ids):
         positions = torch.arange(max(0, end - config.window_left - 1), end,
                                  device="cuda", dtype=torch.int64)
         pages = table[batch, positions // config.page_size].long()
-        key = k[pages, positions % config.page_size, 0].cpu().float()
-        value = v[pages, positions % config.page_size, 0].cpu().float()
-        scores = (q[batch, query].cpu().float() @ key.T) * (DIM ** -0.5)
-        logits = torch.cat((scores, cpu_sink[:, None]), dim=1) if cpu_sink is not None else scores
-        denominator = torch.logsumexp(logits, dim=1)
-        outputs.append((scores - denominator[:, None]).exp() @ value)
-        lse.append(denominator)
+        key = k[pages, positions % config.page_size, 0].cpu().float().numpy()
+        value = v[pages, positions % config.page_size, 0].cpu().float().numpy()
+        query_values = q[batch, query].cpu().float().numpy()
+        scores = np.einsum("hd,kd->hk", query_values, key, optimize=False,
+                           dtype=np.float32) * np.float32(DIM ** -0.5)
+        logits = np.concatenate((scores, cpu_sink[:, None]), axis=1) if cpu_sink is not None else scores
+        maximum = logits.max(axis=1, keepdims=True)
+        denominator = maximum[:, 0] + np.log(np.exp(logits - maximum).sum(axis=1, dtype=np.float32))
+        probability = np.exp(scores - denominator[:, None])
+        output = np.einsum("hk,kd->hd", probability, value, optimize=False, dtype=np.float32)
+        outputs.append(torch.from_numpy(output))
+        lse.append(torch.from_numpy(denominator))
     return torch.stack(outputs), torch.stack(lse)
 
 
@@ -80,9 +86,10 @@ def check(variants, tensors, config, all_queries=False):
         torch.testing.assert_close(actual[empty], expected[empty], rtol=0, atol=0)
         errors[name] = relative
         diagnostic(name + "_complete")
-    baseline, candidate = list(variants.values())
-    assert torch.equal(baseline.out, candidate.out), "loader outputs differ"
-    assert torch.equal(baseline.lse, candidate.lse), "loader LSE differs"
+    baseline = next(iter(variants.values()))
+    for name, candidate in variants.items():
+        assert torch.equal(baseline.out, candidate.out), name + ": loader outputs differ"
+        assert torch.equal(baseline.lse, candidate.lse), name + ": loader LSE differs"
     return errors
 
 
@@ -95,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hybrid", type=Path, required=True)
     parser.add_argument("--async-only", type=Path, required=True)
+    parser.add_argument("--variant", action="append", default=[], metavar="NAME=LIBRARY")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--batch", type=int, default=32)
@@ -124,6 +132,11 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(args.seed)
     libraries = {"hybrid_aiu_async": args.hybrid, "async_only": args.async_only}
+    for item in args.variant:
+        name, separator, path = item.partition("=")
+        if not separator or not name or not path or name in libraries:
+            parser.error("each variant must have a unique NAME=LIBRARY")
+        libraries[name] = Path(path)
     residency = {}
     for name, path in libraries.items():
         library = ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_LOCAL)
@@ -141,7 +154,7 @@ def main():
           "page_size": args.page_size, "window_left": args.window_left,
           "heads": HEADS, "dimension": DIM, "num_splits": 1, "seed": args.seed,
           "iterations": args.iterations, "rounds": args.rounds, "sink": not args.no_sink,
-          "peak_reference_tflops": 415.0, "reference_device": "CPU FP32", "occupancy_ctas_per_sm": residency,
+          "peak_reference_tflops": 415.0, "reference_device": "NumPy CPU FP32", "occupancy_ctas_per_sm": residency,
           "library_sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest()
                              for name, path in libraries.items()}}, args.output)
     if args.check_edge_cases:
