@@ -1,7 +1,6 @@
 # MiMo D512 sliding-window attention on M890P
 
-This branch builds on `D512-accurate` at `67ec38c`. The FA3 Python API is
-unchanged. For BF16, 64 query heads, one KV head, D512, left window 511 or
+The implementation uses the existing FA3 Python API. For BF16, 64 query heads, one KV head, D512, left window 511 or
 512, and 64- or 128-token pages, the dispatcher uses the following paths.
 
 | Input | KV access |
@@ -35,3 +34,18 @@ Restart workers without the earlier FA3 override library and recapture
 CUDA Graphs. With four query positions the timeline should contain
 `d512_swa_fwd` without `gather_active_suffix`. With five positions it should
 contain both. Speed depends on page crossings and the live KV lengths.
+
+## Decode split-KV
+
+For paged decode with at most four query positions per request, explicit
+values of 2, 4 or 8 for the existing Python API's `num_splits` argument divide
+the attended window at 32-key block boundaries. The QK, online-softmax and
+PV loop is unchanged. Each split writes a normalized FP32 partial output
+and an FP32 log-sum-exp, and a separate kernel merges them while including
+the FP32 sink once. Empty splits contribute zero mass.
+
+The default and `num_splits=1` retain the unsplit path. Packed prefill and
+longer paged queries retain their existing paths. Split selection remains
+explicit: the measured B16/B32 × Q4 workloads regress with splitting.
+See [decode measurements](../benchmarks/MIMO_D512_DECODE.md) for timings, MFU
+and reproduction commands.

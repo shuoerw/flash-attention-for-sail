@@ -31,6 +31,16 @@ struct D512SwaParams {
     int batch;
     int page_size;
     float scale;
+    float* partial_o;
+    float* partial_lse;
+    int64_t partial_o_split_stride;
+    int64_t partial_o_batch_stride;
+    int64_t partial_o_row_stride;
+    int64_t partial_o_head_stride;
+    int64_t partial_lse_split_stride;
+    int64_t partial_lse_batch_stride;
+    int64_t partial_lse_head_stride;
+    int num_splits;
 };
 
 // One CTA handles one query token and all 64 local query heads. Warps 0-3
@@ -135,9 +145,10 @@ __device__ __forceinline__ void load_paged_tile(
     cute::cp_async_fence();
 }
 
-template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false>
+template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false, bool SplitKV = false>
 __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     static_assert(!DirectPaged || Paged);
+    static_assert(!SplitKV || DirectPaged);
     int const tid = threadIdx.x;
     int const lane = tid % 32;
     int const warp = __ppu_read_firstlane(tid / 32);
@@ -164,15 +175,36 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
                                     : (Paged ? staged_start : p.cu_k[batch]);
     int const k_count = Paged ? min(p.lengths[batch], q_count + WindowLeft)
         : (p.lengths ? p.lengths[batch] : p.cu_k[batch + 1] - k_start);
-    int const right = query + k_count - q_count;
-    int const left = max(right - WindowLeft, 0);
+    int right = query + k_count - q_count;
+    int left = max(right - WindowLeft, 0);
+    if constexpr (SplitKV) {
+        int const tiles = max(0, (right - left + kTileN) / kTileN);
+        int const begin = tiles * int(blockIdx.z) / p.num_splits;
+        int const end = tiles * (int(blockIdx.z) + 1) / p.num_splits;
+        right = min(right, left + end * kTileN - 1);
+        left += begin * kTileN;
+    }
     int const output_token = VarlenQ ? q_start + query : batch * p.q_length + query;
     auto* out = reinterpret_cast<uint4*>(p.o + int64_t(output_token) * kQElements);
+    int const partial_query = VarlenQ ? q_start + query : query;
+    float* partial_out = nullptr;
     auto* lse = p.lse + (VarlenQ ? q_start + query : int64_t(batch) * kHeads * p.q_length + query);
-    int const lse_stride = VarlenQ ? p.total_q : p.q_length;
-    if (right < 0) {
-        #pragma unroll
-        for (int i = tid; i < kQElements / 8; i += kThreads) { out[i] = make_uint4(0, 0, 0, 0); }
+    int const lse_stride = SplitKV ? int(p.partial_lse_head_stride) : (VarlenQ ? p.total_q : p.q_length);
+    if constexpr (SplitKV) {
+        partial_out = p.partial_o + int64_t(blockIdx.z) * p.partial_o_split_stride
+            + int64_t(batch) * p.partial_o_batch_stride + int64_t(partial_query) * p.partial_o_row_stride;
+        lse = p.partial_lse + int64_t(blockIdx.z) * p.partial_lse_split_stride
+            + int64_t(batch) * p.partial_lse_batch_stride + partial_query;
+    }
+    if (right < left) {
+        if constexpr (SplitKV) {
+            for (int i = tid; i < kQElements; i += kThreads) {
+                partial_out[int64_t(i / kDim) * p.partial_o_head_stride + i % kDim] = 0.0f;
+            }
+        } else {
+            #pragma unroll
+            for (int i = tid; i < kQElements / 8; i += kThreads) { out[i] = make_uint4(0, 0, 0, 0); }
+        }
         if (tid < kHeads) { lse[int64_t(tid) * lse_stride] = -INFINITY; }
         return;
     }
@@ -333,6 +365,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     }
 
     auto final_scale = [&] {
+        if constexpr (SplitKV) { return softmax.finalize(); }
         if (!p.sink) { return softmax.finalize(); }
         typename flash::Softmax<2>::TensorT sink;
         #pragma unroll
@@ -346,23 +379,49 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         lse[int64_t(q_head0) * lse_stride] = softmax.row_sum(0);
         lse[int64_t(q_head0 + 8) * lse_stride] = softmax.row_sum(1);
     }
-    uint32_t converted[kAtoms][4];
-    auto out_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&converted[0][0])), out_acc.layout());
-    flash::convert_type_out(out_acc, out_bf16);
-    // The former Q/V and K tiles are dead, so use the same buffer for coalesced output.
-    #pragma unroll
-    for (int col = 0; col < kAtoms; ++col) {
-        #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            int const row = q_head0 + (v % 2) * 8;
-            int const feature = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
-            reinterpret_cast<uint32_t*>(shared)[(row * kDim + feature) / 2] = converted[col][v];
+    if constexpr (SplitKV) {
+        // Stage 32 heads at a time in the retired Q/K/V buffer for vector stores.
+        for (int group = 0; group < 2; ++group) {
+            __syncthreads();
+            #pragma unroll
+            for (int col = 0; col < kAtoms; ++col) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int const head = q_head0 + (i / 2 % 2) * 8;
+                    int const feature = d_half * 256 + col * 16 + (lane % 4) * 2 + i % 2 + (i / 4) * 8;
+                    if (head / 32 == group) {
+                        reinterpret_cast<float*>(shared)[(head % 32) * kDim + feature] = output[col][i];
+                    }
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int i = tid; i < 32 * kDim / 4; i += kThreads) {
+                int const head = group * 32 + i / (kDim / 4);
+                int const feature = i % (kDim / 4);
+                reinterpret_cast<uint4*>(partial_out + int64_t(head) * p.partial_o_head_stride)[feature]
+                    = reinterpret_cast<uint4 const*>(shared)[i];
+            }
         }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int i = tid; i < kQElements / 8; i += kThreads) {
-        out[i] = reinterpret_cast<uint4 const*>(shared)[i];
+    } else {
+        uint32_t converted[kAtoms][4];
+        auto out_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&converted[0][0])), out_acc.layout());
+        flash::convert_type_out(out_acc, out_bf16);
+        // The former Q/V and K tiles are dead, so use the same buffer for coalesced output.
+        #pragma unroll
+        for (int col = 0; col < kAtoms; ++col) {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                int const row = q_head0 + (v % 2) * 8;
+                int const feature = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
+                reinterpret_cast<uint32_t*>(shared)[(row * kDim + feature) / 2] = converted[col][v];
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = tid; i < kQElements / 8; i += kThreads) {
+            out[i] = reinterpret_cast<uint4 const*>(shared)[i];
+        }
     }
 }
 // Each batch stages only the union of its exact sliding windows. Inactive
@@ -412,11 +471,103 @@ __global__ void gather_active_suffix(D512SwaParams p, uint16_t* k_dst, uint16_t*
     }
 }
 
-template <int WindowLeft, bool DirectPaged>
+template <int NumSplits>
+__global__ __launch_bounds__(kThreads) void d512_swa_merge(D512SwaParams p) {
+    int const flat_query = blockIdx.x;
+    int batch = flat_query / p.q_length;
+    int query = flat_query % p.q_length;
+    int q_start = 0;
+    if (p.cu_q) {
+        int lo = 0, hi = p.batch;
+        while (lo + 1 < hi) {
+            int const mid = (lo + hi) / 2;
+            if (p.cu_q[mid] <= flat_query) { lo = mid; }
+            else { hi = mid; }
+        }
+        batch = lo;
+        q_start = p.cu_q[batch];
+        query = flat_query - q_start;
+    }
+    int const capacity = p.cu_q ? p.cu_q[batch + 1] - q_start : p.q_length;
+    int const count = p.used_q ? p.used_q[batch] : capacity;
+    if (query >= count) { return; }
+    int const lane = threadIdx.x % 32;
+    int const head = blockIdx.y * (kThreads / 32) + threadIdx.x / 32;
+    int const partial_query = p.cu_q ? flat_query : query;
+    int64_t const lse_base = int64_t(batch) * p.partial_lse_batch_stride
+        + int64_t(head) * p.partial_lse_head_stride + partial_query;
+    float weights[NumSplits] = {};
+    float combined_lse = -INFINITY;
+    if (lane == 0) {
+        float maximum = -INFINITY;
+        #pragma unroll
+        for (int split = 0; split < NumSplits; ++split) {
+            weights[split] = p.partial_lse[lse_base + int64_t(split) * p.partial_lse_split_stride];
+            maximum = fmaxf(maximum, weights[split]);
+        }
+        if (maximum != -INFINITY) {
+            if (p.sink) { maximum = fmaxf(maximum, p.sink[head]); }
+            float denominator = p.sink ? expf(p.sink[head] - maximum) : 0.0f;
+            #pragma unroll
+            for (int split = 0; split < NumSplits; ++split) {
+                weights[split] = expf(weights[split] - maximum);
+                denominator += weights[split];
+            }
+            float const inverse = 1.0f / denominator;
+            #pragma unroll
+            for (int split = 0; split < NumSplits; ++split) { weights[split] *= inverse; }
+            combined_lse = maximum + logf(denominator);
+        } else {
+            #pragma unroll
+            for (int split = 0; split < NumSplits; ++split) { weights[split] = 0.0f; }
+        }
+        int64_t const destination = p.cu_q
+            ? int64_t(head) * p.total_q + flat_query
+            : (int64_t(batch) * kHeads + head) * p.q_length + query;
+        p.lse[destination] = combined_lse;
+    }
+    #pragma unroll
+    for (int split = 0; split < NumSplits; ++split) {
+        weights[split] = __shfl_sync(0xffffffff, weights[split], 0);
+    }
+    int64_t const input = int64_t(batch) * p.partial_o_batch_stride
+        + int64_t(partial_query) * p.partial_o_row_stride + int64_t(head) * p.partial_o_head_stride;
+    auto* destination = reinterpret_cast<BF16*>(p.o)
+        + (int64_t(flat_query) * kHeads + head) * kDim;
+    #pragma unroll
+    for (int col = lane * 4; col < kDim; col += 32 * 4) {
+        float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int split = 0; split < NumSplits; ++split) {
+            float4 const part = *reinterpret_cast<float4 const*>(
+                p.partial_o + input + int64_t(split) * p.partial_o_split_stride + col);
+            value.x += weights[split] * part.x;
+            value.y += weights[split] * part.y;
+            value.z += weights[split] * part.z;
+            value.w += weights[split] * part.w;
+        }
+        uint2 packed;
+        auto* converted = reinterpret_cast<BF16*>(&packed);
+        converted[0] = BF16(value.x);
+        converted[1] = BF16(value.y);
+        converted[2] = BF16(value.z);
+        converted[3] = BF16(value.w);
+        *reinterpret_cast<uint2*>(destination + col) = packed;
+    }
+}
+
+template <int NumSplits>
+void launch_d512_merge(D512SwaParams const& inputs, hggcStream_t stream) {
+    dim3 const grid(inputs.total_q, kHeads / (kThreads / 32));
+    d512_swa_merge<NumSplits><<<grid, kThreads, 0, stream>>>(inputs);
+}
+
+template <int WindowLeft, bool DirectPaged, bool SplitKV = false>
 void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
-    auto kernel = inputs.cu_q ? d512_swa_fwd<WindowLeft, true, true, DirectPaged>
-                              : d512_swa_fwd<WindowLeft, true, false, DirectPaged>;
-    dim3 const grid = inputs.cu_q ? dim3(inputs.total_q) : dim3(inputs.q_length, inputs.batch);
+    auto kernel = inputs.cu_q ? d512_swa_fwd<WindowLeft, true, true, DirectPaged, SplitKV>
+                              : d512_swa_fwd<WindowLeft, true, false, DirectPaged, SplitKV>;
+    dim3 grid = inputs.cu_q ? dim3(inputs.total_q) : dim3(inputs.q_length, inputs.batch);
+    if constexpr (SplitKV) { grid.z = inputs.num_splits; }
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
                                     hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
     kernel<<<grid, kThreads, kSmemBytes, stream>>>(inputs);
@@ -446,7 +597,16 @@ void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
 
 template <int WindowLeft>
 void launch_d512(D512SwaParams const& inputs, void* workspace, hggcStream_t stream) {
-    if (!inputs.page_table) {
+    if (inputs.num_splits > 1) {
+        CHECK_CUDA((inputs.num_splits == 2 || inputs.num_splits == 4 || inputs.num_splits == 8)
+            ? hggcSuccess : hggcErrorInvalidValue);
+        launch_d512_paged<WindowLeft, true, true>(inputs, stream);
+        switch (inputs.num_splits) {
+            case 2: launch_d512_merge<2>(inputs, stream); break;
+            case 4: launch_d512_merge<4>(inputs, stream); break;
+            case 8: launch_d512_merge<8>(inputs, stream); break;
+        }
+    } else if (!inputs.page_table) {
         launch_d512_packed<WindowLeft>(inputs, stream);
     } else if (workspace) {
         auto* k = static_cast<uint16_t*>(workspace);
@@ -485,6 +645,16 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hgg
     inputs.batch = params.b;
     inputs.page_size = params.page_table ? params.page_size : 0;
     inputs.scale = params.scale_softmax;
+    inputs.num_splits = params.num_splits > 1 ? params.num_splits : 1;
+    inputs.partial_o = static_cast<float*>(params.oaccum_ptr);
+    inputs.partial_lse = static_cast<float*>(params.softmax_lseaccum_ptr);
+    inputs.partial_o_split_stride = params.oaccum_split_stride;
+    inputs.partial_o_batch_stride = params.oaccum_batch_stride;
+    inputs.partial_o_row_stride = params.oaccum_row_stride;
+    inputs.partial_o_head_stride = params.oaccum_head_stride;
+    inputs.partial_lse_split_stride = params.lseaccum_split_stride;
+    inputs.partial_lse_batch_stride = params.lseaccum_batch_stride;
+    inputs.partial_lse_head_stride = params.lseaccum_head_stride;
     if (params.window_size_left == 511) {
         flash_d512_detail::launch_d512<511>(inputs, workspace, stream);
     } else {
