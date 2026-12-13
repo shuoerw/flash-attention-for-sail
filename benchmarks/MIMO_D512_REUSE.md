@@ -39,6 +39,29 @@ The eight-lanes-per-key layout, fixed unrolled copy sequence and reused per-key 
 
 An earlier four-way run measured 155.14 µs original, 221.81 µs untuned all-vector, 106.12 µs mapped, and 104.70 µs mapped plus K/V reuse. Its independent repeat measured 155.44 / 220.71 / 105.37 / 105.29 µs respectively. All copy variants keep the same attention pipeline; this experiment does not port H200's separate loading/compute thread pipeline or establish a general intrinsic-speed ranking for AIU and cp.async.
 
+## Prefill regression check
+
+Measured on 2026-12-13 on idle **node215 GPU 0**, M890P (39 SMs), driver 2.3.0-r95ae4, SDK 2.2.1 and Torch 2.13.0. Both builds were measured together on the same card, with the whole machine monitored for unrelated compute activity. This is a separate run from the cnp56 decode measurements above; absolute timings across these machines are not a controlled comparison.
+
+Workload: B1, Q=KV=4096, 64 Q heads, one KV head, BF16 D512/V512, FP32 sink, left window512, no split-KV. Packed and paged inputs contain identical logical K/V; paged uses shuffled 64-token physical pages. Each variant shares the same input, output, LSE and staging allocations. CUDA Graphs contain 32 calls, with rotated measurement order and nine samples per variant. Timing excludes input creation and correctness checks, and includes the existing gather for paged prefill.
+
+| Prefill path | Original (µs) | Optimized build (µs) | Latency change | Original MFU | Optimized MFU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Packed contiguous KV | 1864.90 | 1865.34 | +0.023% | 33.362% | 33.354% |
+| Paged KV, including gather | 1859.44 | 1859.50 | +0.003% | 33.460% | 33.459% |
+
+These differences are within the measured sample variation. The loader optimization introduces no measurable prefill regression in these cases. Packed prefill retains its AIU path; long-query paged prefill retains gather followed by the AIU attention path. The modified direct-paged loader applies to at most four queries per sequence.
+
+All 4096 query positions × 64 heads have **bitwise-identical outputs and LSE across all four variants**, including CUDA Graph replay. Sampled independent NumPy FP32 reference checks pass with relative L2 error 0.00176282. Useful FLOPs are `2 × 64 × (512 + 512) × sum(min(i + 1, 513), i=0..4095)` = 258,201,354,240; MFU divides useful TF/s by **415**.
+
+The trace contains 32 attention calls per build/path: one attention kernel per packed call, and one gather plus one attention kernel per paged call. No additional launch is introduced by the optimized build. The selected physical card is GPU 0; the whole-machine process guard recorded no unrelated compute process during the run.
+
+Raw measurements, source copies, the single-GPU trace, library hashes and availability logs are saved on beavor under `/home/admin/dev/t-head/dev/d512-prefill-results-20261213/node215/`: `prefill-check.jsonl`, `prefill-check.trace.json` and `prefill-check.availability.json`.
+
+```bash
+python benchmarks/bench_mimo_d512_prefill.py --baseline /path/to/hybrid.so --candidate /path/to/optimized.so --queries 4096 --page-size 64 --rounds 9 --iterations 32 --output /path/to/new-prefill.jsonl --trace /path/to/new-prefill.trace.json
+```
+
 ## Resources and correctness
 
 The final direct kernel uses **256 vector registers/thread and zero stack bytes**; the original hybrid uses 248 registers. Runtime occupancy queries report **two resident CTAs per SM for every tested variant**. Compiler options and memory allocation policy are identical across builds; no register cap was separately tuned.
