@@ -27,5 +27,7 @@ constexpr int64_t d512_swa_workspace_tokens(int64_t total_q, int batch) {
     return (total_q + kD512GatherRows - 1) / kD512GatherRows * kD512GatherRows
         + int64_t(batch) * kD512GatherSuffix;
 }
+// FP32 state for the two-pass Verify4 path, in elements.
+int64_t d512_swa_state_floats(Flash_fwd_params const& params);
 void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hggcStream_t stream);
 #endif

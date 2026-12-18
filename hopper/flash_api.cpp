@@ -2185,13 +2185,15 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // Empty packed K/V still needs the D512 per-query mask and -inf LSE.
     if (d512_swa && total_q > 0) {
         auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
-        at::Tensor kv_workspace;
+        at::Tensor swa_workspace;
         if (params.page_table && (params.seqlen_q > kD512DirectPagedMaxQueries
                                   || !d512_paged_kv_aligned(params))) {
             auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
-            kv_workspace = at::empty({2, tokens, 512}, q.options());
+            swa_workspace = at::empty({2, tokens, 512}, q.options());
+        } else if (auto const size = d512_swa_state_floats(params)) {
+            swa_workspace = at::empty({size}, q.options().dtype(at::kFloat));
         }
-        run_flash_fwd_d512_swa(params, kv_workspace.defined() ? kv_workspace.data_ptr() : nullptr, stream);
+        run_flash_fwd_d512_swa(params, swa_workspace.defined() ? swa_workspace.data_ptr() : nullptr, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else
 #endif

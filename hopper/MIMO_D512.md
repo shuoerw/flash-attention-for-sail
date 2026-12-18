@@ -28,6 +28,15 @@ eight threads per remaining key issue 16-byte asynchronous copies with reused
 addresses. Page IDs are shared between K and V. Invalid keys are zero-filled,
 and unused page-table entries are not read.
 
+## Verify4 scheduling on 39 CUs
+
+With 64-token pages, aligned K/V, four fixed queries per request, a left
+window of 511, a sink and one partition, batches of 40–45 requests would
+leave a short third wave. A first kernel advances selected full windows by
+seven 32-key tiles. A second kernel resumes those queries from the FP32
+softmax and PV accumulators in the original tile order. Short histories
+use the masked path. Both kernels check lengths on each graph replay.
+
 ## Split-KV for short paged decode
 
 Pass `num_splits=2`, `4`, or `8` to `flash_attn_with_kvcache` when the
